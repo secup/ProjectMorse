@@ -43,6 +43,7 @@ Use `./build/projectmorse --help` to view all options.
 In-app settings panel (right side):
 - `Left/Right` cycles available input devices.
 - `Enter` applies the selected device immediately.
+- `[` / `]` (or `-` / `=`) adjusts waterfall display gain.
 - `D` toggles demo mode on/off.
 - `R` refreshes the device list.
 - `S` saves settings.

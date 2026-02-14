@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -27,6 +28,11 @@ constexpr int kMinWaterfallWidth = 360;
 constexpr int kMinSectionHeight = 90;
 constexpr int kSettingsPanelHeight = 108;
 constexpr int kSettingsPanelPad = 8;
+constexpr float kWaterfallMinDb = -120.0f;
+constexpr float kWaterfallMaxDb = -20.0f;
+constexpr float kWaterfallGainMinDb = -120.0f;
+constexpr float kWaterfallGainMaxDb = 80.0f;
+constexpr float kWaterfallGainStepDb = 2.0f;
 
 constexpr uint32_t kUiFpsDelayMs = 16;
 
@@ -43,6 +49,20 @@ bool parseBoolSetting(std::string value) {
         return static_cast<char>(std::tolower(ch));
     });
     return value == "1" || value == "true" || value == "yes" || value == "on";
+}
+
+bool parseFloatSetting(const std::string& text, float* out) {
+    if (!out) {
+        return false;
+    }
+
+    char* end = nullptr;
+    const float value = std::strtof(text.c_str(), &end);
+    if (end == text.c_str() || *end != '\0') {
+        return false;
+    }
+    *out = value;
+    return true;
 }
 
 }  // namespace
@@ -68,7 +88,7 @@ App::App(Settings settings)
 
     waterfall_width_ = std::max(8, fft_end_bin_ - fft_start_bin_ + 1);
     waterfall_model_ = std::make_unique<dsp::WaterfallModel>(waterfall_width_, cfg_.waterfall_height);
-    waterfall_model_->setRange(-120.0f, -20.0f);
+    applyWaterfallDisplayRange();
 }
 
 App::~App() {
@@ -81,6 +101,10 @@ bool App::init() {
     }
 
     loadPersistedSettings();
+    settings_.waterfall_gain_db = std::clamp(settings_.waterfall_gain_db,
+                                             kWaterfallGainMinDb,
+                                             kWaterfallGainMaxDb);
+    applyWaterfallDisplayRange();
     refreshInputDevices();
 
     if (settings_.input_device.empty() && settings_.input_device_index >= 0) {
@@ -576,6 +600,13 @@ void App::loadPersistedSettings() {
             settings_.input_device_index = -1;
         } else if ((key == "prefer_demo" || key == "force_demo") && !cli_demo_override_) {
             settings_.force_demo_input = parseBoolSetting(value);
+        } else if (key == "waterfall_gain_db") {
+            float gain_db = settings_.waterfall_gain_db;
+            if (parseFloatSetting(value, &gain_db)) {
+                settings_.waterfall_gain_db = std::clamp(gain_db,
+                                                         kWaterfallGainMinDb,
+                                                         kWaterfallGainMaxDb);
+            }
         }
     }
 }
@@ -593,6 +624,7 @@ bool App::savePersistedSettings() {
     output << "# ProjectMorse runtime settings\n";
     output << "input_device=" << selected_input_name_ << "\n";
     output << "prefer_demo=" << (settings_.force_demo_input ? 1 : 0) << "\n";
+    output << "waterfall_gain_db=" << settings_.waterfall_gain_db << "\n";
     return output.good();
 }
 
@@ -646,6 +678,27 @@ bool App::applySelectedInput() {
     return false;
 }
 
+void App::applyWaterfallDisplayRange() {
+    if (!waterfall_model_) {
+        return;
+    }
+
+    const float min_db = kWaterfallMinDb + settings_.waterfall_gain_db;
+    const float max_db = kWaterfallMaxDb + settings_.waterfall_gain_db;
+    waterfall_model_->setRange(min_db, max_db);
+}
+
+void App::adjustWaterfallGain(float delta_db) {
+    settings_.waterfall_gain_db = std::clamp(settings_.waterfall_gain_db + delta_db,
+                                             kWaterfallGainMinDb,
+                                             kWaterfallGainMaxDb);
+    applyWaterfallDisplayRange();
+
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "WF GAIN: %+0.1f DB", settings_.waterfall_gain_db);
+    setSettingsStatus(msg);
+}
+
 std::string App::selectedInputLabel() const {
     return selected_input_name_.empty() ? "DEFAULT" : selected_input_name_;
 }
@@ -692,6 +745,14 @@ void App::handleKeyDown(SDL_Keycode key) {
             } else {
                 setSettingsStatus("SAVE FAILED");
             }
+            break;
+        case SDLK_LEFTBRACKET:
+        case SDLK_MINUS:
+            adjustWaterfallGain(-kWaterfallGainStepDb);
+            break;
+        case SDLK_RIGHTBRACKET:
+        case SDLK_EQUALS:
+            adjustWaterfallGain(kWaterfallGainStepDb);
             break;
         default:
             break;
@@ -838,7 +899,8 @@ void App::renderTrackPanel() {
         return a.display.updated_ms > b.display.updated_ms;
     });
 
-    const int settings_h = std::max(72, std::min(kSettingsPanelHeight, panel.h / 3));
+    const int max_settings_h = std::max(56, panel.h - (2 * kSettingsPanelPad));
+    const int settings_h = std::clamp(kSettingsPanelHeight, 56, max_settings_h);
     SDL_Rect settings_panel{
         panel.x + kSettingsPanelPad,
         panel.y + panel.h - settings_h - kSettingsPanelPad,
@@ -924,10 +986,23 @@ void App::renderSettingsPanel(const SDL_Rect& panel) {
     font_.drawText(renderer_, panel.x + 8, y, mode, SDL_Color{215, 225, 235, 255}, 1);
     y += 12;
 
+    char gain_line[64];
+    std::snprintf(gain_line, sizeof(gain_line), "WF GAIN: %+0.1f DB", settings_.waterfall_gain_db);
+    font_.drawText(renderer_, panel.x + 8, y, gain_line, SDL_Color{215, 225, 235, 255}, 1);
+    y += 12;
+
     font_.drawText(renderer_,
                    panel.x + 8,
                    y,
                    fit("LEFT/RIGHT PICK  ENTER APPLY"),
+                   SDL_Color{130, 170, 210, 255},
+                   1);
+    y += 12;
+
+    font_.drawText(renderer_,
+                   panel.x + 8,
+                   y,
+                   fit("[ ] OR - = GAIN"),
                    SDL_Color{130, 170, 210, 255},
                    1);
     y += 12;

@@ -25,6 +25,7 @@ public:
         std::string input_device;
         int input_device_index = -1;
         bool force_demo_input = false;
+        float waterfall_gain_db = 0.0f;
     };
 
     App();
@@ -119,6 +120,8 @@ private:
     void refreshInputDevices();
     void cycleSelectedInput(int delta);
     bool applySelectedInput();
+    void applyWaterfallDisplayRange();
+    void adjustWaterfallGain(float delta_db);
     std::string selectedInputLabel() const;
     void setSettingsStatus(std::string text, uint32_t ttl_ms = 3000);
 
