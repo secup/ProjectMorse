@@ -53,7 +53,12 @@ In-app settings window:
 
 Settings are persisted to SDL's pref path (`settings.ini`) and reloaded on next launch.
 The bottom bar in the main window always shows the current hotkeys.
-If a selected live device does not produce callbacks shortly after `APPLY`, ProjectMorse automatically falls back to demo mode.
+If a newly applied live device stalls, ProjectMorse attempts to restore the previous live input and reports status.
+
+Input diagnostics:
+- Runtime input switching now prints detailed logs to stderr with prefixes:
+  - `[ProjectMorse/Input]` for app-level selection/apply/restore decisions
+  - `[ProjectMorse/AudioCapture]` for SDL device open/close and negotiated formats
 
 ## Dependencies
 - CMake >= 3.20

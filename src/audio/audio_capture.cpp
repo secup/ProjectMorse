@@ -1,5 +1,7 @@
 #include "projectmorse/audio/audio_capture.hpp"
 
+#include <cstdio>
+
 namespace projectmorse::audio {
 
 AudioCapture::~AudioCapture() {
@@ -23,21 +25,42 @@ bool AudioCapture::start(const Config& config, SampleCallback callback) {
 
     SDL_AudioSpec have{};
     const char* device_name = config_.input_device.empty() ? nullptr : config_.input_device.c_str();
+    std::fprintf(stderr,
+                 "[ProjectMorse/AudioCapture] Open input '%s' (req freq=%d, ch=%d, samples=%d)\n",
+                 device_name ? device_name : "DEFAULT",
+                 want.freq,
+                 static_cast<int>(want.channels),
+                 static_cast<int>(want.samples));
     device_id_ = SDL_OpenAudioDevice(device_name, SDL_TRUE, &want, &have, 0);
     if (device_id_ == 0) {
         last_error_ = SDL_GetError();
+        std::fprintf(stderr,
+                     "[ProjectMorse/AudioCapture] Open failed for '%s': %s\n",
+                     device_name ? device_name : "DEFAULT",
+                     last_error_.c_str());
         callback_ = {};
         return false;
     }
 
     if (have.format != AUDIO_F32SYS || have.channels != config_.channels) {
         last_error_ = "Audio backend did not honor required float mono capture format";
+        std::fprintf(stderr,
+                     "[ProjectMorse/AudioCapture] Unsupported format for '%s' (have fmt=%u, ch=%d)\n",
+                     device_name ? device_name : "DEFAULT",
+                     static_cast<unsigned>(have.format),
+                     static_cast<int>(have.channels));
         SDL_CloseAudioDevice(device_id_);
         device_id_ = 0;
         callback_ = {};
         return false;
     }
 
+    std::fprintf(stderr,
+                 "[ProjectMorse/AudioCapture] Opened '%s' (have freq=%d, ch=%d, samples=%d)\n",
+                 device_name ? device_name : "DEFAULT",
+                 have.freq,
+                 static_cast<int>(have.channels),
+                 static_cast<int>(have.samples));
     running_.store(true);
     SDL_PauseAudioDevice(device_id_, 0);
     return true;
@@ -46,6 +69,9 @@ bool AudioCapture::start(const Config& config, SampleCallback callback) {
 void AudioCapture::stop() {
     running_.store(false);
     if (device_id_ != 0) {
+        std::fprintf(stderr,
+                     "[ProjectMorse/AudioCapture] Closing input device id=%u\n",
+                     static_cast<unsigned>(device_id_));
         SDL_PauseAudioDevice(device_id_, 1);
         SDL_CloseAudioDevice(device_id_);
         device_id_ = 0;

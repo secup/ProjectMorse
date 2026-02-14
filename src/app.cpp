@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstdarg>
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
@@ -78,6 +79,15 @@ uint64_t monotonicMs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
+void logInputEvent(const char* fmt, ...) {
+    std::fprintf(stderr, "[ProjectMorse/Input] ");
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(stderr, fmt, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+}
+
 }  // namespace
 
 App::App()
@@ -142,10 +152,12 @@ bool App::init() {
     if (settings_.force_demo_input) {
         using_demo_input_ = true;
         active_input_label_ = "DEMO";
+        logInputEvent("Startup in forced demo mode.");
         startDemoThread();
     } else if (!initAudioInput()) {
         using_demo_input_ = true;
         active_input_label_ = "DEMO";
+        logInputEvent("Startup live input failed. Falling back to demo mode.");
         startDemoThread();
     }
 
@@ -180,7 +192,7 @@ int App::run() {
             }
         }
 
-        monitorLiveInput(SDL_GetTicks());
+        monitorLiveInput();
         drainDecodeUpdates();
         pruneOldTrackDisplays(SDL_GetTicks());
         render();
@@ -250,6 +262,10 @@ bool App::initAudioInput() {
     audio_cfg.input_device = selected_input_name_;
 
     active_input_label_ = selectedInputLabel();
+    logInputEvent("Opening live input '%s' (rate=%d, frames=%d).",
+                  active_input_label_.c_str(),
+                  audio_cfg.sample_rate,
+                  audio_cfg.frames_per_buffer);
 
     const bool started = audio_capture_.start(audio_cfg,
                                               [this](const float* samples, size_t count) {
@@ -260,16 +276,21 @@ bool App::initAudioInput() {
                                        ? "default input device"
                                        : ("input device \"" + selectedInputLabel() + "\"");
         std::fprintf(stderr,
-                     "Audio capture unavailable on %s (%s), switching to demo signal source.\n",
+                     "Audio capture unavailable on %s (%s).\n",
                      target.c_str(),
                      audio_capture_.lastError().c_str());
+        logInputEvent("Open failed for '%s': %s",
+                      selectedInputLabel().c_str(),
+                      audio_capture_.lastError().c_str());
         return false;
     }
 
     const uint64_t now_ms = monotonicMs();
-    live_apply_started_ms_ = now_ms;
+    live_switch_started_ms_ = now_ms;
     last_audio_callback_ms_.store(now_ms);
     waiting_for_live_callbacks_ = true;
+    logInputEvent("Opened live input '%s'. Waiting for callbacks...",
+                  selectedInputLabel().c_str());
 
     return true;
 }
@@ -319,7 +340,12 @@ void App::audioSamplesCallback(const float* samples, size_t count) {
         return;
     }
 
+    const bool first_after_open = waiting_for_live_callbacks_;
     last_audio_callback_ms_.store(monotonicMs());
+    waiting_for_live_callbacks_ = false;
+    if (first_after_open) {
+        logInputEvent("Received first callback for '%s'.", active_input_label_.c_str());
+    }
 
     const size_t pushed = audio_ring_.push(samples, count);
     if (pushed < count) {
@@ -594,29 +620,47 @@ void App::pruneOldTrackDisplays(uint32_t now_ms) {
     }
 }
 
-void App::monitorLiveInput(uint32_t now_ms) {
-    (void)now_ms;
-
+void App::monitorLiveInput() {
     if (using_demo_input_ || !waiting_for_live_callbacks_) {
         return;
     }
 
-    const uint64_t last_cb = last_audio_callback_ms_.load();
-    if (last_cb > live_apply_started_ms_) {
-        waiting_for_live_callbacks_ = false;
+    const uint64_t now = monotonicMs();
+    if (now <= live_switch_started_ms_ || (now - live_switch_started_ms_) <= 1800) {
         return;
     }
 
-    const uint64_t now = monotonicMs();
-    if (now > live_apply_started_ms_ && (now - live_apply_started_ms_) > 1800) {
-        waiting_for_live_callbacks_ = false;
+    waiting_for_live_callbacks_ = false;
+    logInputEvent("No callbacks received for '%s' within timeout.",
+                  active_input_label_.c_str());
+
+    if (restore_previous_live_on_timeout_ && !previous_live_device_before_apply_.empty()) {
+        logInputEvent("Attempting auto-restore to previous live input '%s'.",
+                      previous_live_device_before_apply_.empty()
+                          ? "DEFAULT"
+                          : previous_live_device_before_apply_.c_str());
         audio_capture_.stop();
-        using_demo_input_ = true;
-        settings_.force_demo_input = true;
-        active_input_label_ = "DEMO";
-        startDemoThread();
-        setSettingsStatus("NO LIVE AUDIO CALLBACKS - DEMO MODE", 5000);
+        selected_input_name_ = previous_live_device_before_apply_;
+        settings_.input_device = selected_input_name_;
+        settings_.input_device_index = -1;
+
+        if (initAudioInput()) {
+            using_demo_input_ = false;
+            settings_.force_demo_input = false;
+            setSettingsStatus("NEW INPUT STALLED - RESTORED PREVIOUS", 5000);
+            logInputEvent("Restore succeeded.");
+        } else {
+            active_input_label_ = "NO INPUT";
+            setSettingsStatus("NEW INPUT STALLED - RESTORE FAILED", 5000);
+            logInputEvent("Restore failed.");
+        }
+    } else {
+        setSettingsStatus("LIVE INPUT HAS NO AUDIO CALLBACKS", 5000);
+        logInputEvent("No restore candidate available.");
     }
+
+    restore_previous_live_on_timeout_ = false;
+    previous_live_device_before_apply_.clear();
 }
 
 void App::loadPersistedSettings() {
@@ -683,6 +727,10 @@ bool App::savePersistedSettings() {
 
 void App::refreshInputDevices() {
     input_devices_ = audio::AudioCapture::listInputDevices();
+    logInputEvent("Refreshed input devices: %zu found.", input_devices_.size());
+    for (size_t i = 0; i < input_devices_.size(); ++i) {
+        logInputEvent("  [%zu] %s", i, input_devices_[i].c_str());
+    }
 }
 
 void App::cycleSelectedInput(int delta) {
@@ -710,25 +758,78 @@ void App::cycleSelectedInput(int delta) {
     settings_.input_device_index = selected_input_name_.empty() ? -1 : (next - 1);
 
     setSettingsStatus("SELECTED: " + selectedInputLabel());
+    logInputEvent("Selected input changed to '%s'.", selectedInputLabel().c_str());
 }
 
 bool App::applySelectedInput() {
+    const bool was_demo = using_demo_input_;
+    const std::string previous_live = was_demo
+                                          ? std::string{}
+                                          : ((active_input_label_ == "DEFAULT")
+                                                 ? std::string{}
+                                                 : active_input_label_);
+
+    if (!was_demo && previous_live == selected_input_name_) {
+        setSettingsStatus("INPUT ALREADY ACTIVE");
+        logInputEvent("Apply skipped: '%s' already active.", selectedInputLabel().c_str());
+        return true;
+    }
+
+    logInputEvent("Apply requested. selected='%s', was_demo=%d, previous_live='%s'",
+                  selectedInputLabel().c_str(),
+                  was_demo ? 1 : 0,
+                  previous_live.empty() ? "DEFAULT" : previous_live.c_str());
+
     stopDemoThread();
     waiting_for_live_callbacks_ = false;
+    restore_previous_live_on_timeout_ = false;
+    previous_live_device_before_apply_.clear();
     audio_capture_.stop();
 
     if (initAudioInput()) {
         using_demo_input_ = false;
         settings_.force_demo_input = false;
+        if (!was_demo) {
+            restore_previous_live_on_timeout_ = true;
+            previous_live_device_before_apply_ = previous_live;
+        }
         setSettingsStatus("LIVE INPUT: " + selectedInputLabel());
+        logInputEvent("Apply succeeded: live input '%s'.", selectedInputLabel().c_str());
         return true;
     }
 
-    using_demo_input_ = true;
-    settings_.force_demo_input = true;
-    active_input_label_ = "DEMO";
-    startDemoThread();
-    setSettingsStatus("FALLBACK TO DEMO");
+    logInputEvent("Apply failed for selected input '%s'.", selectedInputLabel().c_str());
+
+    if (!was_demo && !previous_live.empty()) {
+        selected_input_name_ = previous_live;
+        settings_.input_device = selected_input_name_;
+        settings_.input_device_index = -1;
+        logInputEvent("Attempting immediate restore to previous input '%s'.",
+                      selectedInputLabel().c_str());
+        if (initAudioInput()) {
+            using_demo_input_ = false;
+            settings_.force_demo_input = false;
+            setSettingsStatus("APPLY FAILED - RESTORED PREVIOUS INPUT", 5000);
+            logInputEvent("Immediate restore succeeded.");
+            return false;
+        }
+        logInputEvent("Immediate restore failed.");
+    }
+
+    if (was_demo) {
+        using_demo_input_ = true;
+        settings_.force_demo_input = true;
+        active_input_label_ = "DEMO";
+        startDemoThread();
+        setSettingsStatus("LIVE APPLY FAILED - STILL DEMO", 5000);
+        logInputEvent("Staying in demo mode after failed live apply.");
+    } else {
+        using_demo_input_ = false;
+        settings_.force_demo_input = false;
+        active_input_label_ = "NO INPUT";
+        setSettingsStatus("LIVE APPLY FAILED - NO ACTIVE INPUT", 5000);
+        logInputEvent("No active input after failed apply.");
+    }
     return false;
 }
 
@@ -765,15 +866,19 @@ void App::setSettingsStatus(std::string text, uint32_t ttl_ms) {
 void App::toggleDemoMode() {
     if (using_demo_input_) {
         settings_.force_demo_input = false;
+        logInputEvent("Toggle demo -> attempting live apply.");
         applySelectedInput();
     } else {
         audio_capture_.stop();
         waiting_for_live_callbacks_ = false;
+        restore_previous_live_on_timeout_ = false;
+        previous_live_device_before_apply_.clear();
         using_demo_input_ = true;
         settings_.force_demo_input = true;
         active_input_label_ = "DEMO";
         startDemoThread();
         setSettingsStatus("MODE: DEMO");
+        logInputEvent("Switched to demo mode.");
     }
 }
 
