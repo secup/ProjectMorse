@@ -40,7 +40,8 @@ Choose capture input at startup without editing code:
 
 Use `./build/projectmorse --help` to view all options.
 
-In-app settings panel (right side):
+In-app settings window:
+- Press `F1` to open/close a dedicated settings window.
 - `Left/Right` cycles available input devices.
 - `Enter` applies the selected device immediately.
 - `[` / `]` (or `-` / `=`) adjusts waterfall display gain.
@@ -49,6 +50,7 @@ In-app settings panel (right side):
 - `S` saves settings.
 
 Settings are persisted to SDL's pref path (`settings.ini`) and reloaded on next launch.
+The bottom bar in the main window always shows the current hotkeys.
 
 ## Dependencies
 - CMake >= 3.20

@@ -107,9 +107,10 @@ private:
 
     void render();
     void renderHeader();
+    void renderHotkeyBar();
     void renderWaterfall();
     void renderTrackPanel();
-    void renderSettingsPanel(const SDL_Rect& panel);
+    void renderSettingsWindow();
     UiLayout computeLayout() const;
 
     void handleKeyDown(SDL_Keycode key);
@@ -147,6 +148,7 @@ private:
     std::string settings_file_path_ = "projectmorse_settings.ini";
     std::string settings_status_;
     uint32_t settings_status_until_ms_ = 0;
+    bool settings_window_open_ = false;
     bool cli_input_override_ = false;
     bool cli_demo_override_ = false;
 
