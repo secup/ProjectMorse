@@ -73,6 +73,11 @@ bool pointInRect(int x, int y, const SDL_Rect& rect) {
     return x >= rect.x && y >= rect.y && x < (rect.x + rect.w) && y < (rect.y + rect.h);
 }
 
+uint64_t monotonicMs() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
 }  // namespace
 
 App::App()
@@ -175,6 +180,7 @@ int App::run() {
             }
         }
 
+        monitorLiveInput(SDL_GetTicks());
         drainDecodeUpdates();
         pruneOldTrackDisplays(SDL_GetTicks());
         render();
@@ -260,6 +266,11 @@ bool App::initAudioInput() {
         return false;
     }
 
+    const uint64_t now_ms = monotonicMs();
+    live_apply_started_ms_ = now_ms;
+    last_audio_callback_ms_.store(now_ms);
+    waiting_for_live_callbacks_ = true;
+
     return true;
 }
 
@@ -307,6 +318,8 @@ void App::audioSamplesCallback(const float* samples, size_t count) {
     if (!samples || count == 0) {
         return;
     }
+
+    last_audio_callback_ms_.store(monotonicMs());
 
     const size_t pushed = audio_ring_.push(samples, count);
     if (pushed < count) {
@@ -581,6 +594,31 @@ void App::pruneOldTrackDisplays(uint32_t now_ms) {
     }
 }
 
+void App::monitorLiveInput(uint32_t now_ms) {
+    (void)now_ms;
+
+    if (using_demo_input_ || !waiting_for_live_callbacks_) {
+        return;
+    }
+
+    const uint64_t last_cb = last_audio_callback_ms_.load();
+    if (last_cb > live_apply_started_ms_) {
+        waiting_for_live_callbacks_ = false;
+        return;
+    }
+
+    const uint64_t now = monotonicMs();
+    if (now > live_apply_started_ms_ && (now - live_apply_started_ms_) > 1800) {
+        waiting_for_live_callbacks_ = false;
+        audio_capture_.stop();
+        using_demo_input_ = true;
+        settings_.force_demo_input = true;
+        active_input_label_ = "DEMO";
+        startDemoThread();
+        setSettingsStatus("NO LIVE AUDIO CALLBACKS - DEMO MODE", 5000);
+    }
+}
+
 void App::loadPersistedSettings() {
     if (settings_file_path_.empty()) {
         return;
@@ -675,12 +713,8 @@ void App::cycleSelectedInput(int delta) {
 }
 
 bool App::applySelectedInput() {
-    if (!using_demo_input_ && active_input_label_ == selectedInputLabel()) {
-        setSettingsStatus("INPUT ALREADY ACTIVE");
-        return true;
-    }
-
     stopDemoThread();
+    waiting_for_live_callbacks_ = false;
     audio_capture_.stop();
 
     if (initAudioInput()) {
@@ -734,6 +768,7 @@ void App::toggleDemoMode() {
         applySelectedInput();
     } else {
         audio_capture_.stop();
+        waiting_for_live_callbacks_ = false;
         using_demo_input_ = true;
         settings_.force_demo_input = true;
         active_input_label_ = "DEMO";

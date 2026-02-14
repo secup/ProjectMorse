@@ -53,6 +53,7 @@ In-app settings window:
 
 Settings are persisted to SDL's pref path (`settings.ini`) and reloaded on next launch.
 The bottom bar in the main window always shows the current hotkeys.
+If a selected live device does not produce callbacks shortly after `APPLY`, ProjectMorse automatically falls back to demo mode.
 
 ## Dependencies
 - CMake >= 3.20

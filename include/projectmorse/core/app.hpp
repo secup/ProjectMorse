@@ -117,6 +117,7 @@ private:
 
     void drainDecodeUpdates();
     void pruneOldTrackDisplays(uint32_t now_ms);
+    void monitorLiveInput(uint32_t now_ms);
 
     void render();
     void renderHeader();
@@ -167,6 +168,9 @@ private:
     uint32_t settings_status_until_ms_ = 0;
     bool settings_window_open_ = false;
     SDL_Rect hotkey_settings_button_{0, 0, 0, 0};
+    std::atomic<uint64_t> last_audio_callback_ms_{0};
+    uint64_t live_apply_started_ms_ = 0;
+    bool waiting_for_live_callbacks_ = false;
     bool cli_input_override_ = false;
     bool cli_demo_override_ = false;
 
