@@ -254,6 +254,21 @@ bool App::initTexture() {
     return true;
 }
 
+bool App::resetAudioSubsystem() {
+    audio_capture_.stop();
+
+    if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) != 0) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        logInputEvent("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: %s", SDL_GetError());
+        return false;
+    }
+
+    logInputEvent("SDL audio subsystem reinitialized.");
+    return true;
+}
+
 bool App::initAudioInput() {
     audio::AudioCapture::Config audio_cfg;
     audio_cfg.sample_rate = cfg_.sample_rate;
@@ -639,7 +654,14 @@ void App::monitorLiveInput() {
                       previous_live_device_before_apply_.empty()
                           ? "DEFAULT"
                           : previous_live_device_before_apply_.c_str());
-        audio_capture_.stop();
+        if (!resetAudioSubsystem()) {
+            active_input_label_ = "NO INPUT";
+            setSettingsStatus("RESTORE FAILED - AUDIO RESET ERROR", 5000);
+            logInputEvent("Auto-restore aborted: audio subsystem reset failed.");
+            restore_previous_live_on_timeout_ = false;
+            previous_live_device_before_apply_.clear();
+            return;
+        }
         selected_input_name_ = previous_live_device_before_apply_;
         settings_.input_device = selected_input_name_;
         settings_.input_device_index = -1;
@@ -786,7 +808,11 @@ bool App::applySelectedInput() {
     waiting_for_live_callbacks_ = false;
     restore_previous_live_on_timeout_ = false;
     previous_live_device_before_apply_.clear();
-    audio_capture_.stop();
+    if (!resetAudioSubsystem()) {
+        setSettingsStatus("AUDIO BACKEND RESET FAILED", 5000);
+        logInputEvent("Apply aborted: audio subsystem reset failed.");
+        return false;
+    }
 
     if (initAudioInput()) {
         using_demo_input_ = false;
@@ -808,6 +834,11 @@ bool App::applySelectedInput() {
         settings_.input_device_index = -1;
         logInputEvent("Attempting immediate restore to previous input '%s'.",
                       previous_live.empty() ? "DEFAULT" : previous_live.c_str());
+        if (!resetAudioSubsystem()) {
+            setSettingsStatus("RESTORE FAILED - AUDIO RESET ERROR", 5000);
+            logInputEvent("Immediate restore aborted: audio subsystem reset failed.");
+            return false;
+        }
         if (initAudioInput()) {
             using_demo_input_ = false;
             settings_.force_demo_input = false;

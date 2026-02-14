@@ -92,6 +92,7 @@ private:
 
     bool initSdl();
     bool initTexture();
+    bool resetAudioSubsystem();
     bool initAudioInput();
     void initDecoderPool();
 
