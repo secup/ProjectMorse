@@ -69,6 +69,10 @@ bool parseFloatSetting(const std::string& text, float* out) {
     return true;
 }
 
+bool pointInRect(int x, int y, const SDL_Rect& rect) {
+    return x >= rect.x && y >= rect.y && x < (rect.x + rect.w) && y < (rect.y + rect.h);
+}
+
 }  // namespace
 
 App::App()
@@ -166,6 +170,8 @@ int App::run() {
                 } else {
                     handleKeyDown(ev.key.keysym.sym);
                 }
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                handleMouseDown(ev.button.x, ev.button.y, ev.button.button);
             }
         }
 
@@ -717,6 +723,142 @@ void App::setSettingsStatus(std::string text, uint32_t ttl_ms) {
     settings_status_until_ms_ = SDL_GetTicks() + ttl_ms;
 }
 
+void App::toggleDemoMode() {
+    if (using_demo_input_) {
+        settings_.force_demo_input = false;
+        applySelectedInput();
+    } else {
+        audio_capture_.stop();
+        using_demo_input_ = true;
+        settings_.force_demo_input = true;
+        active_input_label_ = "DEMO";
+        startDemoThread();
+        setSettingsStatus("MODE: DEMO");
+    }
+}
+
+App::SettingsUiLayout App::computeSettingsUiLayout(int rw, int rh) const {
+    SettingsUiLayout ui{};
+
+    const int dialog_w = std::clamp(rw - 120, kSettingsWindowMinWidth, kSettingsWindowMaxWidth);
+    const int dialog_h = std::clamp(rh - 180, kSettingsWindowMinHeight, kSettingsWindowMaxHeight);
+    ui.panel = SDL_Rect{
+        (rw - dialog_w) / 2,
+        std::max(kHeaderHeight + 8, (rh - dialog_h) / 2),
+        dialog_w,
+        dialog_h
+    };
+
+    const int pad = kSettingsWindowPad;
+    const int content_x = ui.panel.x + pad;
+    const int content_w = std::max(120, ui.panel.w - (2 * pad));
+    const int button_h = 24;
+
+    ui.close_button = SDL_Rect{
+        ui.panel.x + ui.panel.w - pad - 72,
+        ui.panel.y + pad - 2,
+        72,
+        button_h
+    };
+
+    int row_y = ui.panel.y + pad + 34;
+    ui.device_prev_button = SDL_Rect{content_x, row_y, 24, button_h};
+    ui.device_next_button = SDL_Rect{content_x + content_w - 24, row_y, 24, button_h};
+    ui.apply_button = SDL_Rect{ui.device_next_button.x - 8 - 72, row_y, 72, button_h};
+
+    row_y += 36;
+    ui.mode_toggle_button = SDL_Rect{content_x + content_w - 118, row_y, 118, button_h};
+
+    row_y += 34;
+    ui.gain_down_button = SDL_Rect{content_x + content_w - 68, row_y, 30, button_h};
+    ui.gain_up_button = SDL_Rect{content_x + content_w - 30, row_y, 30, button_h};
+
+    const int bottom_y = ui.panel.y + ui.panel.h - pad - button_h;
+    ui.save_button = SDL_Rect{content_x + content_w - 86, bottom_y, 86, button_h};
+    ui.refresh_button = SDL_Rect{ui.save_button.x - 8 - 104, bottom_y, 104, button_h};
+    if (ui.refresh_button.x < content_x) {
+        ui.refresh_button.x = content_x;
+        ui.refresh_button.w = std::max(72, ui.save_button.x - content_x - 8);
+    }
+
+    return ui;
+}
+
+bool App::handleSettingsWindowClick(int x, int y) {
+    int rw = cfg_.window_width;
+    int rh = cfg_.window_height;
+    SDL_GetRendererOutputSize(renderer_, &rw, &rh);
+    const SettingsUiLayout ui = computeSettingsUiLayout(rw, rh);
+
+    if (!pointInRect(x, y, ui.panel)) {
+        settings_window_open_ = false;
+        setSettingsStatus("SETTINGS CLOSED");
+        return true;
+    }
+    if (pointInRect(x, y, ui.close_button)) {
+        settings_window_open_ = false;
+        setSettingsStatus("SETTINGS CLOSED");
+        return true;
+    }
+    if (pointInRect(x, y, ui.device_prev_button)) {
+        refreshInputDevices();
+        cycleSelectedInput(-1);
+        return true;
+    }
+    if (pointInRect(x, y, ui.device_next_button)) {
+        refreshInputDevices();
+        cycleSelectedInput(1);
+        return true;
+    }
+    if (pointInRect(x, y, ui.apply_button)) {
+        applySelectedInput();
+        return true;
+    }
+    if (pointInRect(x, y, ui.mode_toggle_button)) {
+        toggleDemoMode();
+        return true;
+    }
+    if (pointInRect(x, y, ui.gain_down_button)) {
+        adjustWaterfallGain(-kWaterfallGainStepDb);
+        return true;
+    }
+    if (pointInRect(x, y, ui.gain_up_button)) {
+        adjustWaterfallGain(kWaterfallGainStepDb);
+        return true;
+    }
+    if (pointInRect(x, y, ui.refresh_button)) {
+        refreshInputDevices();
+        setSettingsStatus("DEVICE LIST REFRESHED");
+        return true;
+    }
+    if (pointInRect(x, y, ui.save_button)) {
+        if (savePersistedSettings()) {
+            setSettingsStatus("SETTINGS SAVED");
+        } else {
+            setSettingsStatus("SAVE FAILED");
+        }
+        return true;
+    }
+
+    return true;
+}
+
+void App::handleMouseDown(int x, int y, uint8_t button) {
+    if (button != SDL_BUTTON_LEFT) {
+        return;
+    }
+
+    if (settings_window_open_) {
+        handleSettingsWindowClick(x, y);
+        return;
+    }
+
+    if (pointInRect(x, y, hotkey_settings_button_)) {
+        settings_window_open_ = true;
+        setSettingsStatus("SETTINGS OPEN");
+    }
+}
+
 void App::handleKeyDown(SDL_Keycode key) {
     if (key == SDLK_F1) {
         settings_window_open_ = !settings_window_open_;
@@ -742,17 +884,7 @@ void App::handleKeyDown(SDL_Keycode key) {
             applySelectedInput();
             break;
         case SDLK_d:
-            if (using_demo_input_) {
-                settings_.force_demo_input = false;
-                applySelectedInput();
-            } else {
-                audio_capture_.stop();
-                using_demo_input_ = true;
-                settings_.force_demo_input = true;
-                active_input_label_ = "DEMO";
-                startDemoThread();
-                setSettingsStatus("MODE: DEMO");
-            }
+            toggleDemoMode();
             break;
         case SDLK_r:
             refreshInputDevices();
@@ -883,16 +1015,36 @@ void App::renderHotkeyBar() {
     SDL_SetRenderDrawColor(renderer_, 64, 80, 108, 255);
     SDL_RenderDrawLine(renderer_, 0, bar.y, rw, bar.y);
 
-    std::string hint = "F1 SETTINGS  ESC QUIT";
-    if (settings_window_open_) {
-        hint = "F1 OR ESC CLOSE SETTINGS  LEFT/RIGHT DEVICE  ENTER APPLY  [ ] GAIN  D DEMO  R REFRESH  S SAVE";
-    }
+    const std::string button_label = settings_window_open_ ? "CLOSE SETTINGS" : "OPEN SETTINGS";
+    const int button_w = std::max(94, font_.measureTextWidth(button_label, 1) + 12);
+    const int button_h = 20;
+    hotkey_settings_button_ = SDL_Rect{8, bar.y + 4, button_w, button_h};
 
-    int max_chars = std::max(8, (rw - 20) / 6);
+    SDL_SetRenderDrawColor(renderer_,
+                           settings_window_open_ ? 82 : 52,
+                           settings_window_open_ ? 108 : 72,
+                           settings_window_open_ ? 148 : 104,
+                           255);
+    SDL_RenderFillRect(renderer_, &hotkey_settings_button_);
+    SDL_SetRenderDrawColor(renderer_, 104, 132, 172, 255);
+    SDL_RenderDrawRect(renderer_, &hotkey_settings_button_);
+    font_.drawText(renderer_,
+                   hotkey_settings_button_.x + 6,
+                   hotkey_settings_button_.y + 7,
+                   button_label,
+                   SDL_Color{220, 235, 250, 255},
+                   1);
+
+    std::string hint = settings_window_open_
+                           ? "MOUSE: DEVICE < > APPLY  MODE TOGGLE  GAIN +/-  REFRESH SAVE  ESC CLOSE"
+                           : "CLICK OPEN SETTINGS (OR PRESS F1). ESC QUITS.";
+
+    const int hint_x = hotkey_settings_button_.x + hotkey_settings_button_.w + 10;
+    int max_chars = std::max(4, (rw - hint_x - 8) / 6);
     if (static_cast<int>(hint.size()) > max_chars) {
         hint = hint.substr(0, static_cast<size_t>(max_chars));
     }
-    font_.drawText(renderer_, 10, bar.y + 9, hint, SDL_Color{150, 180, 220, 255}, 1);
+    font_.drawText(renderer_, hint_x, bar.y + 9, hint, SDL_Color{150, 180, 220, 255}, 1);
 }
 
 void App::renderWaterfall() {
@@ -999,19 +1151,28 @@ void App::renderSettingsWindow() {
     SDL_Rect overlay{0, 0, rw, rh};
     SDL_RenderFillRect(renderer_, &overlay);
 
-    const int dialog_w = std::clamp(rw - 120, kSettingsWindowMinWidth, kSettingsWindowMaxWidth);
-    const int dialog_h = std::clamp(rh - 180, kSettingsWindowMinHeight, kSettingsWindowMaxHeight);
-    SDL_Rect panel{
-        (rw - dialog_w) / 2,
-        std::max(kHeaderHeight + 8, (rh - dialog_h) / 2),
-        dialog_w,
-        dialog_h
-    };
+    const SettingsUiLayout ui = computeSettingsUiLayout(rw, rh);
+    const SDL_Rect panel = ui.panel;
 
     SDL_SetRenderDrawColor(renderer_, 18, 25, 38, 250);
     SDL_RenderFillRect(renderer_, &panel);
     SDL_SetRenderDrawColor(renderer_, 90, 120, 160, 255);
     SDL_RenderDrawRect(renderer_, &panel);
+
+    const auto drawButton = [&](const SDL_Rect& rect, const std::string& label, bool accent) {
+        SDL_SetRenderDrawColor(renderer_,
+                               accent ? 84 : 42,
+                               accent ? 112 : 58,
+                               accent ? 150 : 86,
+                               255);
+        SDL_RenderFillRect(renderer_, &rect);
+        SDL_SetRenderDrawColor(renderer_, 110, 140, 184, 255);
+        SDL_RenderDrawRect(renderer_, &rect);
+
+        const int tx = rect.x + std::max(3, (rect.w - font_.measureTextWidth(label, 1)) / 2);
+        const int ty = rect.y + 7;
+        font_.drawText(renderer_, tx, ty, label, SDL_Color{225, 238, 252, 255}, 1);
+    };
 
     const int max_chars = std::max(10, (panel.w - (2 * kSettingsWindowPad)) / 6);
     const auto fit = [max_chars](std::string text) {
@@ -1024,45 +1185,53 @@ void App::renderSettingsWindow() {
         return text.substr(0, static_cast<size_t>(max_chars - 3)) + "...";
     };
 
-    int y = panel.y + kSettingsWindowPad;
     const int x = panel.x + kSettingsWindowPad;
 
-    font_.drawText(renderer_, x, y, "SETTINGS WINDOW", SDL_Color{255, 218, 158, 255}, 1);
-    y += 16;
+    font_.drawText(renderer_, x, panel.y + kSettingsWindowPad, "SETTINGS WINDOW", SDL_Color{255, 218, 158, 255}, 1);
+    drawButton(ui.close_button, "CLOSE", false);
 
-    font_.drawText(renderer_,
-                   x,
-                   y,
-                   fit("INPUT DEVICE: " + selectedInputLabel()),
-                   SDL_Color{175, 219, 255, 255},
-                   1);
-    y += 14;
+    const int device_label_y = ui.device_prev_button.y - 12;
+    font_.drawText(renderer_, x, device_label_y, "INPUT DEVICE", SDL_Color{132, 171, 214, 255}, 1);
+    drawButton(ui.device_prev_button, "<", false);
+    drawButton(ui.device_next_button, ">", false);
+    drawButton(ui.apply_button, "APPLY", true);
+
+    std::string device_text = selectedInputLabel();
+    const int device_text_x = ui.device_prev_button.x + ui.device_prev_button.w + 8;
+    const int device_text_max_px = std::max(10, ui.apply_button.x - 8 - device_text_x);
+    while (!device_text.empty() && font_.measureTextWidth(device_text, 1) > device_text_max_px) {
+        if (device_text.size() <= 3) {
+            break;
+        }
+        device_text = device_text.substr(0, device_text.size() - 1);
+    }
+    if (font_.measureTextWidth(device_text, 1) > device_text_max_px && !device_text.empty()) {
+        device_text = device_text.substr(0, std::max<size_t>(1, device_text.size() - 1));
+    }
+    font_.drawText(renderer_, device_text_x, ui.device_prev_button.y + 7, device_text, SDL_Color{222, 230, 238, 255}, 1);
 
     const std::string mode = using_demo_input_ ? "INPUT MODE: DEMO" : "INPUT MODE: LIVE";
-    font_.drawText(renderer_, x, y, mode, SDL_Color{222, 230, 238, 255}, 1);
-    y += 14;
+    font_.drawText(renderer_,
+                   x,
+                   ui.mode_toggle_button.y + 7,
+                   mode,
+                   SDL_Color{222, 230, 238, 255},
+                   1);
+    drawButton(ui.mode_toggle_button, using_demo_input_ ? "SWITCH LIVE" : "SWITCH DEMO", false);
 
-    char gain_line[64];
+    char gain_line[96];
     std::snprintf(gain_line, sizeof(gain_line), "WATERFALL GAIN: %+0.1f DB", settings_.waterfall_gain_db);
-    font_.drawText(renderer_, x, y, gain_line, SDL_Color{222, 230, 238, 255}, 1);
-    y += 20;
+    font_.drawText(renderer_, x, ui.gain_down_button.y + 7, gain_line, SDL_Color{222, 230, 238, 255}, 1);
+    drawButton(ui.gain_down_button, "-", false);
+    drawButton(ui.gain_up_button, "+", false);
 
-    font_.drawText(renderer_, x, y, "CONTROLS:", SDL_Color{255, 218, 158, 255}, 1);
-    y += 14;
-    font_.drawText(renderer_, x, y, "LEFT/RIGHT  SELECT DEVICE", SDL_Color{132, 171, 214, 255}, 1);
-    y += 12;
-    font_.drawText(renderer_, x, y, "ENTER       APPLY DEVICE", SDL_Color{132, 171, 214, 255}, 1);
-    y += 12;
-    font_.drawText(renderer_, x, y, "[ ] OR - =  WATERFALL GAIN", SDL_Color{132, 171, 214, 255}, 1);
-    y += 12;
-    font_.drawText(renderer_, x, y, "D           TOGGLE DEMO/LIVE", SDL_Color{132, 171, 214, 255}, 1);
-    y += 12;
-    font_.drawText(renderer_, x, y, "R           REFRESH INPUT DEVICES", SDL_Color{132, 171, 214, 255}, 1);
-    y += 12;
-    font_.drawText(renderer_, x, y, "S           SAVE SETTINGS", SDL_Color{132, 171, 214, 255}, 1);
-    y += 12;
-    font_.drawText(renderer_, x, y, "ESC OR F1   CLOSE SETTINGS WINDOW", SDL_Color{132, 171, 214, 255}, 1);
-    y += 18;
+    const int help_y = ui.gain_down_button.y + 34;
+    font_.drawText(renderer_,
+                   x,
+                   help_y,
+                   fit("CLICK BUTTONS OR USE KEYS: LEFT/RIGHT ENTER [ ] D R S"),
+                   SDL_Color{132, 171, 214, 255},
+                   1);
 
     const uint32_t now_ms = SDL_GetTicks();
     std::string status;
@@ -1076,7 +1245,11 @@ void App::renderSettingsWindow() {
         }
         status = "CONFIG FILE: " + file_name;
     }
-    font_.drawText(renderer_, x, y, fit(status), SDL_Color{112, 136, 165, 255}, 1);
+    const int status_y = ui.refresh_button.y - 14;
+    font_.drawText(renderer_, x, status_y, fit(status), SDL_Color{112, 136, 165, 255}, 1);
+
+    drawButton(ui.refresh_button, "REFRESH", false);
+    drawButton(ui.save_button, "SAVE", true);
 
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
 }

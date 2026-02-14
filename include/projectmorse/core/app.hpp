@@ -77,6 +77,19 @@ private:
         SDL_Rect panel{0, 0, 0, 0};
     };
 
+    struct SettingsUiLayout {
+        SDL_Rect panel{0, 0, 0, 0};
+        SDL_Rect close_button{0, 0, 0, 0};
+        SDL_Rect device_prev_button{0, 0, 0, 0};
+        SDL_Rect device_next_button{0, 0, 0, 0};
+        SDL_Rect apply_button{0, 0, 0, 0};
+        SDL_Rect mode_toggle_button{0, 0, 0, 0};
+        SDL_Rect gain_down_button{0, 0, 0, 0};
+        SDL_Rect gain_up_button{0, 0, 0, 0};
+        SDL_Rect refresh_button{0, 0, 0, 0};
+        SDL_Rect save_button{0, 0, 0, 0};
+    };
+
     bool initSdl();
     bool initTexture();
     bool initAudioInput();
@@ -112,8 +125,11 @@ private:
     void renderTrackPanel();
     void renderSettingsWindow();
     UiLayout computeLayout() const;
+    SettingsUiLayout computeSettingsUiLayout(int rw, int rh) const;
 
     void handleKeyDown(SDL_Keycode key);
+    void handleMouseDown(int x, int y, uint8_t button);
+    bool handleSettingsWindowClick(int x, int y);
 
     void loadPersistedSettings();
     bool savePersistedSettings();
@@ -123,6 +139,7 @@ private:
     bool applySelectedInput();
     void applyWaterfallDisplayRange();
     void adjustWaterfallGain(float delta_db);
+    void toggleDemoMode();
     std::string selectedInputLabel() const;
     void setSettingsStatus(std::string text, uint32_t ttl_ms = 3000);
 
@@ -149,6 +166,7 @@ private:
     std::string settings_status_;
     uint32_t settings_status_until_ms_ = 0;
     bool settings_window_open_ = false;
+    SDL_Rect hotkey_settings_button_{0, 0, 0, 0};
     bool cli_input_override_ = false;
     bool cli_demo_override_ = false;
 

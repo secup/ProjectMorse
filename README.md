@@ -41,6 +41,8 @@ Choose capture input at startup without editing code:
 Use `./build/projectmorse --help` to view all options.
 
 In-app settings window:
+- Click `OPEN SETTINGS` in the bottom bar (or press `F1`) to open/close the settings window.
+- Mouse controls inside settings are fully clickable: device `<`/`>`, `APPLY`, mode toggle, gain `-`/`+`, `REFRESH`, `SAVE`, and `CLOSE`.
 - Press `F1` to open/close a dedicated settings window.
 - `Left/Right` cycles available input devices.
 - `Enter` applies the selected device immediately.
