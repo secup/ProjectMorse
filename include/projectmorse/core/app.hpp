@@ -1,0 +1,142 @@
+#pragma once
+
+#include "projectmorse/audio/audio_capture.hpp"
+#include "projectmorse/core/concurrent_queue.hpp"
+#include "projectmorse/core/spsc_ring_buffer.hpp"
+#include "projectmorse/decoder/morse_decoder_pool.hpp"
+#include "projectmorse/dsp/fft_engine.hpp"
+#include "projectmorse/dsp/waterfall_model.hpp"
+#include "projectmorse/ui/bitmap_font.hpp"
+#include "projectmorse/ui/sdl_include.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace projectmorse::core {
+
+class App {
+public:
+    App();
+    ~App();
+
+    App(const App&) = delete;
+    App& operator=(const App&) = delete;
+
+    bool init();
+    int run();
+
+private:
+    struct TrackDisplay {
+        float freq_hz = 0.0f;
+        float snr_db = 0.0f;
+        float wpm = 0.0f;
+        uint32_t updated_ms = 0;
+        std::string text;
+    };
+
+    struct Config {
+        int sample_rate = 48000;
+        int fft_size = 4096;
+        int hop_size = 480;
+        float passband_low_hz = 300.0f;
+        float passband_high_hz = 3300.0f;
+        int waterfall_height = 760;
+        int window_width = 1600;
+        int window_height = 940;
+        int max_tracks = 64;
+    };
+
+    struct Peak {
+        float freq_hz = 0.0f;
+        float snr_db = 0.0f;
+    };
+
+    struct DspTrack {
+        int id = 0;
+        float freq_hz = 0.0f;
+        float snr_db = 0.0f;
+        bool seen = false;
+        int missed_frames = 0;
+    };
+
+    struct UiLayout {
+        SDL_Rect waterfall{0, 0, 0, 0};
+        SDL_Rect panel{0, 0, 0, 0};
+    };
+
+    bool initSdl();
+    bool initTexture();
+    bool initAudioInput();
+    void initDecoderPool();
+
+    void shutdown();
+
+    void audioSamplesCallback(const float* samples, size_t count);
+
+    void startDspThread();
+    void stopDspThread();
+    void dspLoop();
+
+    void startDemoThread();
+    void stopDemoThread();
+    void demoLoop();
+
+    float estimateNoiseFloor(const std::vector<float>& row_db) const;
+    std::vector<Peak> detectPeaks(const std::vector<float>& row_db, float noise_floor_db) const;
+    std::vector<decoder::CarrierObservation> updateTrackers(const std::vector<Peak>& peaks,
+                                                            float noise_floor_db,
+                                                            uint64_t frame_index,
+                                                            std::vector<DspTrack>& tracks,
+                                                            int& next_track_id) const;
+
+    void drainDecodeUpdates();
+    void pruneOldTrackDisplays(uint32_t now_ms);
+
+    void render();
+    void renderHeader();
+    void renderWaterfall();
+    void renderTrackPanel();
+    UiLayout computeLayout() const;
+
+    Config cfg_;
+
+    SDL_Window* window_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+    SDL_Texture* waterfall_texture_ = nullptr;
+
+    int fft_start_bin_ = 0;
+    int fft_end_bin_ = 0;
+    int waterfall_width_ = 0;
+
+    std::vector<uint8_t> waterfall_rgb_;
+    UiLayout ui_layout_;
+
+    audio::AudioCapture audio_capture_;
+    bool using_demo_input_ = false;
+
+    SpscRingBuffer<float> audio_ring_;
+    std::atomic<uint64_t> dropped_input_samples_{0};
+
+    dsp::FftEngine fft_engine_;
+    std::unique_ptr<dsp::WaterfallModel> waterfall_model_;
+
+    decoder::MorseDecoderPool decoder_pool_;
+    ConcurrentQueue<decoder::DecodeUpdate> decode_updates_;
+    std::unordered_map<int, TrackDisplay> track_display_;
+
+    ui::BitmapFont font_;
+
+    std::thread dsp_thread_;
+    std::thread demo_thread_;
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> dsp_running_{false};
+    std::atomic<bool> demo_running_{false};
+};
+
+}  // namespace projectmorse::core

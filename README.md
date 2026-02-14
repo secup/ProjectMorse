@@ -1,0 +1,31 @@
+# ProjectMorse
+
+ProjectMorse is a cross-platform SDL2 desktop app for multi-threaded CW (Morse) monitoring over a 3 kHz audio passband.
+
+## Goals (v1)
+- Capture live audio (48 kHz mono) from radio/soundcard input.
+- Render a large real-time waterfall for ~300-3300 Hz.
+- Detect multiple CW carriers and decode them in parallel worker threads.
+- Show per-carrier decoded text, SNR estimate, and WPM estimate.
+
+## Architecture
+- `Audio thread` (SDL2 capture callback): pushes samples into an SPSC ring buffer.
+- `DSP thread`: STFT/FFT, waterfall row generation, carrier peak detection/tracking.
+- `Decoder worker pool`: per-carrier state machines (hysteretic keying + timing to dits/dahs).
+- `UI thread`: SDL2 rendering of waterfall + decode panel.
+
+## Build
+```bash
+cmake -S . -B build
+cmake --build build -j
+./build/projectmorse
+```
+
+## Dependencies
+- CMake >= 3.20
+- C++20 compiler
+- SDL2 development package
+
+## Current state
+This scaffold already runs the full threaded pipeline and renders live data.
+The Morse decoder is intentionally conservative and should be treated as a baseline for refinement (timing adaptation, tracking, denoise, and symbol confidence tuning).
