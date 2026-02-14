@@ -634,7 +634,7 @@ void App::monitorLiveInput() {
     logInputEvent("No callbacks received for '%s' within timeout.",
                   active_input_label_.c_str());
 
-    if (restore_previous_live_on_timeout_ && !previous_live_device_before_apply_.empty()) {
+    if (restore_previous_live_on_timeout_) {
         logInputEvent("Attempting auto-restore to previous live input '%s'.",
                       previous_live_device_before_apply_.empty()
                           ? "DEFAULT"
@@ -763,11 +763,13 @@ void App::cycleSelectedInput(int delta) {
 
 bool App::applySelectedInput() {
     const bool was_demo = using_demo_input_;
-    const std::string previous_live = was_demo
+    const bool had_previous_live = !was_demo && active_input_label_ != "NO INPUT";
+    const std::string previous_live = (!had_previous_live || active_input_label_ == "DEFAULT")
                                           ? std::string{}
-                                          : ((active_input_label_ == "DEFAULT")
-                                                 ? std::string{}
-                                                 : active_input_label_);
+                                          : active_input_label_;
+    const std::string previous_live_display = had_previous_live
+                                                  ? (previous_live.empty() ? "DEFAULT" : previous_live)
+                                                  : "NONE";
 
     if (!was_demo && previous_live == selected_input_name_) {
         setSettingsStatus("INPUT ALREADY ACTIVE");
@@ -778,7 +780,7 @@ bool App::applySelectedInput() {
     logInputEvent("Apply requested. selected='%s', was_demo=%d, previous_live='%s'",
                   selectedInputLabel().c_str(),
                   was_demo ? 1 : 0,
-                  previous_live.empty() ? "DEFAULT" : previous_live.c_str());
+                  previous_live_display.c_str());
 
     stopDemoThread();
     waiting_for_live_callbacks_ = false;
@@ -789,7 +791,7 @@ bool App::applySelectedInput() {
     if (initAudioInput()) {
         using_demo_input_ = false;
         settings_.force_demo_input = false;
-        if (!was_demo) {
+        if (had_previous_live) {
             restore_previous_live_on_timeout_ = true;
             previous_live_device_before_apply_ = previous_live;
         }
@@ -800,12 +802,12 @@ bool App::applySelectedInput() {
 
     logInputEvent("Apply failed for selected input '%s'.", selectedInputLabel().c_str());
 
-    if (!was_demo && !previous_live.empty()) {
+    if (had_previous_live) {
         selected_input_name_ = previous_live;
         settings_.input_device = selected_input_name_;
         settings_.input_device_index = -1;
         logInputEvent("Attempting immediate restore to previous input '%s'.",
-                      selectedInputLabel().c_str());
+                      previous_live.empty() ? "DEFAULT" : previous_live.c_str());
         if (initAudioInput()) {
             using_demo_input_ = false;
             settings_.force_demo_input = false;
