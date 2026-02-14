@@ -1,12 +1,14 @@
 #include "projectmorse/core/app.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cctype>
 #include <cstdarg>
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -15,9 +17,20 @@ namespace projectmorse::core {
 
 namespace {
 
-constexpr float kTrackMatchHz = 20.0f;
-constexpr int kTrackMaxMissedFrames = 260;
-constexpr float kPeakThresholdDb = 8.0f;
+constexpr float kTrackMatchHz = 32.0f;
+constexpr int kTrackMaxMissedFrames = 420;
+constexpr int kTrackOffObsMaxMissedFrames = 2;
+constexpr float kTrackSpawnSnrDb = 12.0f;
+constexpr float kPeakThresholdDb = 9.8f;
+constexpr float kPeakLocalProminenceDb = 3.6f;
+constexpr float kPeakMinSeparationHz = 36.0f;
+constexpr float kChannelLockTrackAssignHz = 90.0f;
+constexpr float kChannelLockSpawnWindowHz = 120.0f;
+constexpr float kChannelLockToggleWindowHz = 32.0f;
+constexpr float kTrackDemodNoiseOffsetHz = 180.0f;
+constexpr float kTrackDemodSignalAlpha = 0.35f;
+constexpr float kTrackDemodNoiseAlpha = 0.04f;
+constexpr float kTrackDemodIQLpAlpha = 0.045f;
 constexpr size_t kPeakCap = 64;
 
 constexpr int kHeaderHeight = 60;
@@ -38,6 +51,23 @@ constexpr float kWaterfallMaxDb = -20.0f;
 constexpr float kWaterfallGainMinDb = -120.0f;
 constexpr float kWaterfallGainMaxDb = 80.0f;
 constexpr float kWaterfallGainStepDb = 2.0f;
+constexpr uint64_t kLiveCallbackTimeoutMs = 3400;
+constexpr uint32_t kStartupCallbackProbeMs = 320;
+constexpr uint64_t kLiveReopenSettleMs = 260;
+constexpr int kNoCallbackNudgeMaxAttempts = 2;
+constexpr uint32_t kNoCallbackNudgeSettleMs = 120;
+constexpr int kNoCallbackColdReopenMaxAttempts = 2;
+constexpr uint32_t kDecodedTrackActiveMs = 6000;
+constexpr int kWaterfallOverlayTrackCap = 24;
+constexpr int kWaterfallOverlayMissedFrames = 84;
+constexpr int kWaterfallLabelMissedFrames = 72;
+constexpr uint32_t kWaterfallTextStaleMs = 25000;
+constexpr uint64_t kDspSummaryLogIntervalMs = 1200;
+constexpr size_t kDecodeLogMinChars = 4;
+constexpr size_t kDecodeLogGrowthChars = 2;
+constexpr uint32_t kDecodeLogMinIntervalMs = 1200;
+constexpr size_t kDecodeLogTailChars = 48;
+constexpr size_t kTrackFullTextMaxChars = 4096;
 
 constexpr uint32_t kUiFpsDelayMs = 16;
 
@@ -88,6 +118,350 @@ void logInputEvent(const char* fmt, ...) {
     std::fputc('\n', stderr);
 }
 
+void logDetectEvent(const char* fmt, ...) {
+    std::fprintf(stderr, "[ProjectMorse/Detect] ");
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(stderr, fmt, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+}
+
+void SDLCALL silenceOutputCallback(void* userdata, Uint8* stream, int len) {
+    (void)userdata;
+    if (!stream || len <= 0) {
+        return;
+    }
+    SDL_memset(stream, 0, static_cast<size_t>(len));
+}
+
+std::string normalizeInputName(const std::string& value) {
+    if (value == "DEFAULT") {
+        return {};
+    }
+    return value;
+}
+
+std::string resolveInputName(const std::string& value, const std::vector<std::string>& available_inputs) {
+    (void)available_inputs;
+    const std::string normalized = normalizeInputName(value);
+    if (!normalized.empty()) {
+        return normalized;
+    }
+    return {};
+}
+
+std::string inputNameLabel(const std::string& value) {
+    return value.empty() ? "DEFAULT" : value;
+}
+
+struct LikelyCwScore {
+    float score = 0.0f;
+    int matched_patterns = 0;
+    bool has_strong_keyword = false;
+    std::string normalized_text;
+    std::string match_tags;
+};
+
+std::string normalizeDecodedText(std::string text) {
+    std::string out;
+    out.reserve(text.size());
+
+    bool last_space = true;
+    for (char ch : text) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        const char up = static_cast<char>(std::toupper(uch));
+        if (std::isalnum(static_cast<unsigned char>(up)) || up == '?') {
+            out.push_back(up);
+            last_space = false;
+        } else if (!last_space) {
+            out.push_back(' ');
+            last_space = true;
+        }
+    }
+
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::string compactDecodedText(const std::string& text, size_t max_chars) {
+    const std::string normalized = normalizeDecodedText(text);
+    if (normalized.empty()) {
+        return {};
+    }
+
+    std::string compact;
+    compact.reserve(normalized.size());
+    for (char ch : normalized) {
+        if (ch == ' ') {
+            continue;
+        }
+        compact.push_back(ch);
+    }
+
+    if (compact.empty()) {
+        return {};
+    }
+    if (compact.size() > max_chars) {
+        compact = compact.substr(compact.size() - max_chars);
+    }
+    return compact;
+}
+
+void appendRollingTextHistory(std::string& history,
+                              const std::string& previous_window,
+                              const std::string& new_window,
+                              size_t max_chars) {
+    if (new_window.empty()) {
+        return;
+    }
+
+    if (history.empty()) {
+        history = new_window;
+    } else if (new_window == previous_window) {
+        return;
+    } else {
+        size_t overlap = 0;
+        const size_t max_overlap = std::min(previous_window.size(), new_window.size());
+        for (size_t len = max_overlap; len > 0; --len) {
+            if (previous_window.compare(previous_window.size() - len, len, new_window, 0, len) == 0) {
+                overlap = len;
+                break;
+            }
+        }
+
+        if (overlap < new_window.size()) {
+            history.append(new_window.substr(overlap));
+        }
+    }
+
+    if (history.size() > max_chars) {
+        history.erase(0, history.size() - max_chars);
+    }
+}
+
+std::vector<std::string> wrapMonospaceText(const std::string& text,
+                                           size_t max_cols,
+                                           size_t max_lines) {
+    std::vector<std::string> lines;
+    if (text.empty() || max_cols == 0 || max_lines == 0) {
+        return lines;
+    }
+
+    size_t pos = 0;
+    const size_t n = text.size();
+    while (pos < n && lines.size() < max_lines) {
+        while (pos < n && text[pos] == ' ') {
+            ++pos;
+        }
+        if (pos >= n) {
+            break;
+        }
+        if (text[pos] == '\n') {
+            ++pos;
+            continue;
+        }
+
+        const size_t max_end = std::min(pos + max_cols, n);
+        const size_t newline = text.find('\n', pos);
+        if (newline != std::string::npos && newline <= max_end) {
+            if (newline > pos) {
+                lines.emplace_back(text.substr(pos, newline - pos));
+            }
+            pos = newline + 1;
+            continue;
+        }
+
+        size_t break_pos = std::string::npos;
+        if (max_end < n) {
+            for (size_t i = max_end; i > pos; --i) {
+                if (text[i - 1] == ' ') {
+                    break_pos = i - 1;
+                    break;
+                }
+            }
+        }
+
+        size_t end = (break_pos != std::string::npos) ? break_pos : max_end;
+        while (end > pos && text[end - 1] == ' ') {
+            --end;
+        }
+        if (end <= pos) {
+            end = max_end;
+        }
+
+        lines.emplace_back(text.substr(pos, end - pos));
+        pos = (break_pos != std::string::npos) ? (break_pos + 1) : end;
+    }
+
+    return lines;
+}
+
+bool containsToken(const std::string& normalized_text, const std::string& token) {
+    if (token.empty() || normalized_text.empty()) {
+        return false;
+    }
+
+    if (normalized_text == token) {
+        return true;
+    }
+
+    const std::string padded_haystack = " " + normalized_text + " ";
+    const std::string padded_needle = " " + token + " ";
+    if (padded_haystack.find(padded_needle) != std::string::npos) {
+        return true;
+    }
+
+    if (token.size() <= 1) {
+        return false;
+    }
+
+    return normalized_text.find(token) != std::string::npos;
+}
+
+LikelyCwScore scoreLikelyCwText(const std::string& raw_text, float snr_db, float wpm) {
+    LikelyCwScore out;
+    out.normalized_text = normalizeDecodedText(raw_text);
+    if (out.normalized_text.empty()) {
+        return out;
+    }
+
+    struct Pattern {
+        const char* token = nullptr;
+        float weight = 0.0f;
+        bool strong = false;
+    };
+    constexpr std::array<Pattern, 9> kPatterns{{
+        {"CQ", 3.8f, true},
+        {"TEST", 4.4f, true},
+        {"599", 4.2f, true},
+        {"5NN", 4.2f, true},
+        {"TU", 2.2f, false},
+        {"DE", 2.0f, false},
+        {"QRZ", 2.8f, true},
+        {"73", 1.8f, false},
+        {"BK", 1.6f, false},
+    }};
+
+    std::vector<std::string> hit_tokens;
+    hit_tokens.reserve(kPatterns.size());
+    for (const auto& pattern : kPatterns) {
+        if (!pattern.token) {
+            continue;
+        }
+        if (containsToken(out.normalized_text, pattern.token)) {
+            out.score += pattern.weight;
+            out.has_strong_keyword = out.has_strong_keyword || pattern.strong;
+            hit_tokens.emplace_back(pattern.token);
+        }
+    }
+
+    out.matched_patterns = static_cast<int>(hit_tokens.size());
+
+    int token_count = 0;
+    int single_noise_tokens = 0;
+    int long_tokens = 0;
+    std::string token;
+    for (char ch : out.normalized_text) {
+        if (ch == ' ') {
+            if (!token.empty()) {
+                ++token_count;
+                if (token == "E" || token == "T" || token == "I") {
+                    ++single_noise_tokens;
+                }
+                if (token.size() >= 2) {
+                    ++long_tokens;
+                }
+                token.clear();
+            }
+            continue;
+        }
+        token.push_back(ch);
+    }
+    if (!token.empty()) {
+        ++token_count;
+        if (token == "E" || token == "T" || token == "I") {
+            ++single_noise_tokens;
+        }
+        if (token.size() >= 2) {
+            ++long_tokens;
+        }
+    }
+
+    const int q_count = static_cast<int>(std::count(out.normalized_text.begin(),
+                                                    out.normalized_text.end(),
+                                                    '?'));
+
+    if (token_count >= 2) {
+        out.score += 1.0f;
+    }
+    if (token_count >= 4) {
+        out.score += 0.8f;
+    }
+
+    if (token_count > 0) {
+        const float quality_ratio = static_cast<float>(long_tokens) / static_cast<float>(token_count);
+        const float noise_ratio = static_cast<float>(single_noise_tokens) / static_cast<float>(token_count);
+        out.score += quality_ratio * 3.2f;
+        out.score -= noise_ratio * 2.2f;
+    }
+
+    if (token_count >= 4 && (single_noise_tokens * 100) >= (token_count * 60)) {
+        out.score -= 4.0f;
+    }
+    if (long_tokens == 0) {
+        out.score -= 2.5f;
+    }
+    out.score -= static_cast<float>(std::min(4, q_count));
+
+    std::array<bool, 36> symbol_seen{};
+    int unique_symbols = 0;
+    int non_space_symbols = 0;
+    for (char ch : out.normalized_text) {
+        if (ch == ' ') {
+            continue;
+        }
+        ++non_space_symbols;
+
+        int idx = -1;
+        if (ch >= 'A' && ch <= 'Z') {
+            idx = ch - 'A';
+        } else if (ch >= '0' && ch <= '9') {
+            idx = 26 + (ch - '0');
+        }
+        if (idx >= 0 && !symbol_seen[static_cast<size_t>(idx)]) {
+            symbol_seen[static_cast<size_t>(idx)] = true;
+            ++unique_symbols;
+        }
+    }
+    if (non_space_symbols >= 10 && unique_symbols <= 3) {
+        out.score -= 2.0f;
+    }
+    if (unique_symbols >= 5) {
+        out.score += 0.8f;
+    }
+    if (unique_symbols >= 8) {
+        out.score += 0.8f;
+    }
+
+    out.score += std::clamp(snr_db, 0.0f, 16.0f) * 0.12f;
+    if (wpm >= 10.0f && wpm <= 40.0f) {
+        out.score += 1.0f;
+    } else if (wpm > 55.0f || wpm < 7.0f) {
+        out.score -= 1.2f;
+    }
+
+    out.score = std::max(0.0f, out.score);
+
+    for (size_t i = 0; i < hit_tokens.size(); ++i) {
+        out.match_tags += (i == 0 ? "" : ",");
+        out.match_tags += hit_tokens[i];
+    }
+    return out;
+}
+
 }  // namespace
 
 App::App()
@@ -96,6 +470,7 @@ App::App()
 App::App(Settings settings)
     : settings_(std::move(settings)),
       audio_ring_(static_cast<size_t>(cfg_.sample_rate * 20)),
+      record_ring_(static_cast<size_t>(cfg_.sample_rate * 90)),
       fft_engine_(static_cast<size_t>(cfg_.fft_size)) {
     cli_input_override_ = !settings_.input_device.empty() || settings_.input_device_index >= 0;
     cli_demo_override_ = settings_.force_demo_input;
@@ -142,23 +517,127 @@ bool App::init() {
         }
     }
     selected_input_name_ = settings_.input_device;
+    if (!selected_input_name_.empty()) {
+        const auto match = std::find(input_devices_.begin(), input_devices_.end(), selected_input_name_);
+        if (match == input_devices_.end()) {
+            logInputEvent("Selected input '%s' is not in current device list.",
+                          selected_input_name_.c_str());
+        }
+    }
 
     if (!initTexture()) {
         return false;
     }
 
+    startInputRecorder();
+
     initDecoderPool();
 
-    if (settings_.force_demo_input) {
+    auto waitForStartupCallback = [this](uint32_t timeout_ms) {
+        const uint64_t deadline = monotonicMs() + timeout_ms;
+        while (monotonicMs() < deadline) {
+            if (!waiting_for_live_callbacks_.load()) {
+                return true;
+            }
+            SDL_Delay(20);
+        }
+        return !waiting_for_live_callbacks_.load();
+    };
+
+    if (!settings_.replay_input_path.empty()) {
+        using_replay_input_ = true;
+        using_demo_input_ = false;
+        settings_.force_demo_input = false;
+        waiting_for_live_callbacks_.store(false);
+        const std::filesystem::path replay_path(settings_.replay_input_path);
+        if (!std::filesystem::exists(replay_path)) {
+            std::fprintf(stderr, "Replay file does not exist: %s\n",
+                         settings_.replay_input_path.c_str());
+            return false;
+        }
+        active_input_label_ = "REPLAY: " + replay_path.filename().string();
+        if (!startReplayThread()) {
+            std::fprintf(stderr, "Replay input initialization failed for '%s'.\n",
+                         settings_.replay_input_path.c_str());
+            return false;
+        }
+        setSettingsStatus("REPLAY INPUT: " + replay_path.filename().string(), 5000);
+        logInputEvent("Startup in replay mode from '%s'%s.",
+                      settings_.replay_input_path.c_str(),
+                      settings_.replay_loop ? " (loop enabled)" : "");
+    } else if (settings_.force_demo_input) {
+        using_replay_input_ = false;
         using_demo_input_ = true;
         active_input_label_ = "DEMO";
         logInputEvent("Startup in forced demo mode.");
         startDemoThread();
-    } else if (!initAudioInput()) {
-        using_demo_input_ = true;
-        active_input_label_ = "DEMO";
-        logInputEvent("Startup live input failed. Falling back to demo mode.");
-        startDemoThread();
+    } else {
+        using_replay_input_ = false;
+        using_demo_input_ = false;
+        settings_.force_demo_input = false;
+
+        bool live_ready = false;
+        input_force_queue_mode_ = false;
+        capture_clock_prime_attempted_ = false;
+        if (initAudioInput()) {
+            live_ready = true;
+            if (waitForStartupCallback(kStartupCallbackProbeMs)) {
+                logInputEvent("Startup callback probe succeeded for '%s' (backend=%s).",
+                              active_input_label_.c_str(),
+                              audio_capture_.isQueueMode() ? "queue" : "callback");
+            } else {
+                logInputEvent("Startup selected input '%s' opened; callbacks pending, continuing startup.",
+                              active_input_label_.c_str());
+#ifndef _WIN32
+                if (ensureCaptureClockPrimed()) {
+                    capture_clock_prime_attempted_ = true;
+                    setSettingsStatus("STARTUP: WAITING FOR CALLBACKS (CLOCK PRIMED)", 3500);
+                } else {
+                    setSettingsStatus("STARTUP: WAITING FOR CALLBACKS", 3500);
+                }
+#else
+                setSettingsStatus("STARTUP: WAITING FOR CALLBACKS", 3500);
+#endif
+            }
+        } else {
+            logInputEvent("Startup open failed for selected input '%s'.", selectedInputLabel().c_str());
+            input_force_queue_mode_ = true;
+            logInputEvent("Startup retry opening selected input '%s' with queued capture backend.",
+                          selectedInputLabel().c_str());
+            if (initAudioInput()) {
+                live_ready = true;
+                if (waitForStartupCallback(kStartupCallbackProbeMs)) {
+                    logInputEvent("Startup callback probe succeeded for '%s' (backend=queue).",
+                                  active_input_label_.c_str());
+                } else {
+                    logInputEvent("Startup selected input '%s' opened in queue mode; callbacks pending.",
+                                  active_input_label_.c_str());
+#ifndef _WIN32
+                    if (ensureCaptureClockPrimed()) {
+                        capture_clock_prime_attempted_ = true;
+                        setSettingsStatus("STARTUP: WAITING FOR QUEUE CALLBACKS (CLOCK PRIMED)", 3500);
+                    } else {
+                        setSettingsStatus("STARTUP: WAITING FOR QUEUE CALLBACKS", 3500);
+                    }
+#else
+                    setSettingsStatus("STARTUP: WAITING FOR QUEUE CALLBACKS", 3500);
+#endif
+                }
+            } else {
+                logInputEvent("Startup queued-backend open failed for selected input '%s'.",
+                              selectedInputLabel().c_str());
+            }
+        }
+
+        if (!live_ready) {
+            active_input_label_ = "NO INPUT";
+            audio_capture_.stop();
+            waiting_for_live_callbacks_.store(false);
+            const std::string failed_label = selectedInputLabel();
+            setSettingsStatus("SELECTED INPUT FAILED: " + failed_label, 7000);
+            logInputEvent("Selected input '%s' failed at startup. No automatic fallback performed.",
+                          failed_label.c_str());
+        }
     }
 
     startDspThread();
@@ -192,6 +671,17 @@ int App::run() {
             }
         }
 
+        if (using_replay_input_ && !replay_running_.load() && !replay_finished_notified_) {
+            replay_finished_notified_ = true;
+            if (settings_.replay_loop) {
+                setSettingsStatus("REPLAY LOOP STOPPED", 5000);
+                logInputEvent("Replay loop thread stopped.");
+            } else {
+                setSettingsStatus("REPLAY FINISHED", 5000);
+                logInputEvent("Replay file reached EOF.");
+            }
+        }
+
         monitorLiveInput();
         drainDecodeUpdates();
         pruneOldTrackDisplays(SDL_GetTicks());
@@ -209,6 +699,8 @@ bool App::initSdl() {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return false;
     }
+    logInputEvent("SDL initialized (audio driver=%s).",
+                  SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "none");
 
     window_ = SDL_CreateWindow("ProjectMorse - Multi-Threaded CW Decoder",
                                SDL_WINDOWPOS_CENTERED,
@@ -257,15 +749,15 @@ bool App::initTexture() {
 bool App::resetAudioSubsystem() {
     audio_capture_.stop();
 
-    if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) != 0) {
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    }
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
-        logInputEvent("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: %s", SDL_GetError());
+    SDL_AudioQuit();
+    SDL_Delay(static_cast<Uint32>(kLiveReopenSettleMs));
+    if (SDL_AudioInit(nullptr) != 0) {
+        logInputEvent("SDL_AudioInit failed: %s", SDL_GetError());
         return false;
     }
 
-    logInputEvent("SDL audio subsystem reinitialized.");
+    logInputEvent("SDL audio subsystem reinitialized (driver=%s).",
+                  SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "none");
     return true;
 }
 
@@ -274,13 +766,24 @@ bool App::initAudioInput() {
     audio_cfg.sample_rate = cfg_.sample_rate;
     audio_cfg.channels = 1;
     audio_cfg.frames_per_buffer = cfg_.hop_size;
-    audio_cfg.input_device = selected_input_name_;
+    audio_cfg.prefer_queue_capture = input_force_queue_mode_;
+    const std::string resolved_input = resolveInputName(selected_input_name_, input_devices_);
+    audio_cfg.input_device = resolved_input;
+    const std::string resolved_label = inputNameLabel(resolved_input);
+    const char* backend_label = audio_cfg.prefer_queue_capture ? "queue" : "callback";
 
-    active_input_label_ = selectedInputLabel();
-    logInputEvent("Opening live input '%s' (rate=%d, frames=%d).",
+    const uint64_t now_ms = monotonicMs();
+    live_switch_started_ms_ = now_ms;
+    last_audio_callback_ms_.store(now_ms);
+    waiting_for_live_callbacks_.store(true);
+    no_callback_nudge_attempts_ = 0;
+
+    active_input_label_ = resolved_label;
+    logInputEvent("Opening live input '%s' (rate=%d, frames=%d, backend=%s).",
                   active_input_label_.c_str(),
                   audio_cfg.sample_rate,
-                  audio_cfg.frames_per_buffer);
+                  audio_cfg.frames_per_buffer,
+                  backend_label);
 
     const bool started = audio_capture_.start(audio_cfg,
                                               [this](const float* samples, size_t count) {
@@ -289,25 +792,85 @@ bool App::initAudioInput() {
     if (!started) {
         const std::string target = audio_cfg.input_device.empty()
                                        ? "default input device"
-                                       : ("input device \"" + selectedInputLabel() + "\"");
+                                       : ("input device \"" + resolved_label + "\"");
         std::fprintf(stderr,
                      "Audio capture unavailable on %s (%s).\n",
                      target.c_str(),
                      audio_capture_.lastError().c_str());
         logInputEvent("Open failed for '%s': %s",
-                      selectedInputLabel().c_str(),
+                      resolved_label.c_str(),
                       audio_capture_.lastError().c_str());
+        waiting_for_live_callbacks_.store(false);
         return false;
     }
 
-    const uint64_t now_ms = monotonicMs();
-    live_switch_started_ms_ = now_ms;
-    last_audio_callback_ms_.store(now_ms);
-    waiting_for_live_callbacks_ = true;
-    logInputEvent("Opened live input '%s'. Waiting for callbacks...",
-                  selectedInputLabel().c_str());
+    logInputEvent("Opened live input '%s' (backend=%s). Waiting for callbacks...",
+                  resolved_label.c_str(),
+                  audio_capture_.isQueueMode() ? "queue" : "callback");
 
     return true;
+}
+
+bool App::ensureCaptureClockPrimed() {
+    if (capture_clock_prime_output_device_ != 0) {
+        return true;
+    }
+
+    SDL_AudioSpec want{};
+    want.freq = cfg_.sample_rate;
+    want.format = AUDIO_F32SYS;
+    want.channels = 1;
+    want.samples = static_cast<Uint16>(cfg_.hop_size);
+    want.callback = silenceOutputCallback;
+    want.userdata = nullptr;
+
+    SDL_AudioSpec have{};
+    capture_clock_prime_output_label_.clear();
+
+    auto tryOpenOutput = [&](const char* device_name, const char* label) -> bool {
+        const SDL_AudioDeviceID dev = SDL_OpenAudioDevice(device_name, SDL_FALSE, &want, &have, 0);
+        if (dev == 0) {
+            return false;
+        }
+        capture_clock_prime_output_device_ = dev;
+        capture_clock_prime_output_label_ = label ? label : "DEFAULT";
+        SDL_PauseAudioDevice(capture_clock_prime_output_device_, 0);
+        logInputEvent("Capture clock prime output opened '%s' (id=%u, rate=%d).",
+                      capture_clock_prime_output_label_.c_str(),
+                      static_cast<unsigned>(capture_clock_prime_output_device_),
+                      have.freq);
+        return true;
+    };
+
+    if (tryOpenOutput(nullptr, "DEFAULT")) {
+        return true;
+    }
+
+    const int out_count = SDL_GetNumAudioDevices(SDL_FALSE);
+    for (int i = 0; i < out_count; ++i) {
+        const char* name = SDL_GetAudioDeviceName(i, SDL_FALSE);
+        if (!name || !name[0]) {
+            continue;
+        }
+        if (tryOpenOutput(name, name)) {
+            return true;
+        }
+    }
+
+    logInputEvent("Capture clock prime output open failed: %s", SDL_GetError());
+    return false;
+}
+
+void App::releaseCaptureClockPrime() {
+    if (capture_clock_prime_output_device_ != 0) {
+        logInputEvent("Capture clock prime output closing '%s' (id=%u).",
+                      capture_clock_prime_output_label_.empty() ? "DEFAULT" : capture_clock_prime_output_label_.c_str(),
+                      static_cast<unsigned>(capture_clock_prime_output_device_));
+        SDL_PauseAudioDevice(capture_clock_prime_output_device_, 1);
+        SDL_CloseAudioDevice(capture_clock_prime_output_device_);
+        capture_clock_prime_output_device_ = 0;
+    }
+    capture_clock_prime_output_label_.clear();
 }
 
 void App::initDecoderPool() {
@@ -331,7 +894,10 @@ void App::shutdown() {
 
     stopDspThread();
     stopDemoThread();
+    stopReplayThread();
     audio_capture_.stop();
+    releaseCaptureClockPrime();
+    stopInputRecorder();
     decoder_pool_.stop();
 
     if (waterfall_texture_) {
@@ -355,16 +921,112 @@ void App::audioSamplesCallback(const float* samples, size_t count) {
         return;
     }
 
-    const bool first_after_open = waiting_for_live_callbacks_;
-    last_audio_callback_ms_.store(monotonicMs());
-    waiting_for_live_callbacks_ = false;
+    const bool first_after_open = waiting_for_live_callbacks_.exchange(false);
+    const uint64_t now_ms = monotonicMs();
+    last_audio_callback_ms_.store(now_ms);
     if (first_after_open) {
-        logInputEvent("Received first callback for '%s'.", active_input_label_.c_str());
+        const uint64_t elapsed_ms = (now_ms > live_switch_started_ms_)
+                                        ? (now_ms - live_switch_started_ms_)
+                                        : 0;
+        no_callback_nudge_attempts_ = 0;
+        no_callback_cold_reopen_attempts_ = 0;
+        logInputEvent("Received first callback for '%s' after %llums (backend=%s).",
+                      active_input_label_.c_str(),
+                      static_cast<unsigned long long>(elapsed_ms),
+                      audio_capture_.isQueueMode() ? "queue" : "callback");
     }
 
     const size_t pushed = audio_ring_.push(samples, count);
     if (pushed < count) {
         dropped_input_samples_.fetch_add(count - pushed);
+    }
+
+    if (recording_enabled_ && record_running_.load()) {
+        const size_t rec_pushed = record_ring_.push(samples, count);
+        if (rec_pushed < count) {
+            dropped_record_samples_.fetch_add(count - rec_pushed);
+        }
+    }
+}
+
+void App::startInputRecorder() {
+    recording_enabled_ = false;
+    record_running_.store(false);
+    dropped_record_samples_.store(0);
+    written_record_samples_.store(0);
+    record_output_path_.clear();
+    record_ring_.clear();
+
+    if (!settings_.record_input_samples) {
+        return;
+    }
+
+    std::filesystem::path out_path = settings_.record_output_path;
+    if (out_path.empty()) {
+        out_path = "projectmorse_capture.f32";
+    }
+
+    std::error_code ec;
+    if (!out_path.parent_path().empty()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+
+    record_stream_.open(out_path, std::ios::binary | std::ios::trunc);
+    if (!record_stream_.is_open()) {
+        setSettingsStatus("REC FAILED: CANNOT OPEN FILE", 6000);
+        logInputEvent("Input recorder failed to open '%s'.", out_path.string().c_str());
+        return;
+    }
+
+    record_output_path_ = out_path.string();
+    record_running_.store(true);
+    recording_enabled_ = true;
+    record_thread_ = std::thread(&App::inputRecorderLoop, this);
+    logInputEvent("Input recorder armed: writing float32 samples to '%s'.",
+                  record_output_path_.c_str());
+    setSettingsStatus("REC ON: " + record_output_path_, 3500);
+}
+
+void App::stopInputRecorder() {
+    record_running_.store(false);
+    if (record_thread_.joinable()) {
+        record_thread_.join();
+    }
+
+    if (record_stream_.is_open()) {
+        record_stream_.flush();
+        record_stream_.close();
+    }
+
+    if (recording_enabled_) {
+        logInputEvent("Input recorder stopped: file='%s' samples=%llu dropped=%llu",
+                      record_output_path_.c_str(),
+                      static_cast<unsigned long long>(written_record_samples_.load()),
+                      static_cast<unsigned long long>(dropped_record_samples_.load()));
+    }
+
+    recording_enabled_ = false;
+}
+
+void App::inputRecorderLoop() {
+    std::vector<float> chunk(8192, 0.0f);
+
+    while (record_running_.load() || record_ring_.size() > 0) {
+        const size_t popped = record_ring_.pop(chunk.data(), chunk.size());
+        if (popped == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+
+        record_stream_.write(reinterpret_cast<const char*>(chunk.data()),
+                             static_cast<std::streamsize>(popped * sizeof(float)));
+        if (!record_stream_.good()) {
+            logInputEvent("Input recorder write failed for '%s'.",
+                          record_output_path_.c_str());
+            record_running_.store(false);
+            break;
+        }
+        written_record_samples_.fetch_add(static_cast<uint64_t>(popped));
     }
 }
 
@@ -399,6 +1061,7 @@ void App::dspLoop() {
     int next_track_id = 1;
 
     uint64_t frame_index = 0;
+    uint64_t last_dsp_summary_ms = 0;
 
     while (dsp_running_.load()) {
         const size_t popped = audio_ring_.pop(input_chunk.data(), input_chunk.size());
@@ -423,7 +1086,166 @@ void App::dspLoop() {
             const float noise_floor_db = estimateNoiseFloor(band_row);
             const auto peaks = detectPeaks(band_row, noise_floor_db);
             auto observations = updateTrackers(peaks, noise_floor_db, frame_index, tracks, next_track_id);
+
+            // Per-track narrowband envelope demod on the latest hop window.
+            const size_t hop = static_cast<size_t>(cfg_.hop_size);
+            if (!observations.empty() &&
+                pending.size() >= hop &&
+                cfg_.sample_rate > 0) {
+                const float* hop_samples = pending.data() + (pending.size() - hop);
+                const float sample_rate_f = static_cast<float>(cfg_.sample_rate);
+                const float two_pi = 2.0f * static_cast<float>(M_PI);
+                const auto toneEnvelope = [&](float freq_hz) -> float {
+                    if (freq_hz < 40.0f || freq_hz > (sample_rate_f * 0.5f - 40.0f)) {
+                        return 1e-12f;
+                    }
+
+                    const float omega = two_pi * (freq_hz / sample_rate_f);
+                    const float cos_step = std::cos(omega);
+                    const float sin_step = std::sin(omega);
+                    float c = 1.0f;
+                    float s = 0.0f;
+                    float acc_i = 0.0f;
+                    float acc_q = 0.0f;
+                    for (size_t i = 0; i < hop; ++i) {
+                        const float x = hop_samples[i];
+                        acc_i += x * c;
+                        acc_q += x * s;
+
+                        const float next_c = c * cos_step - s * sin_step;
+                        const float next_s = s * cos_step + c * sin_step;
+                        c = next_c;
+                        s = next_s;
+                    }
+
+                    const float mag = std::sqrt(acc_i * acc_i + acc_q * acc_q) / static_cast<float>(hop);
+                    if (!std::isfinite(mag) || mag <= 0.0f) {
+                        return 1e-12f;
+                    }
+                    return mag;
+                };
+
+                for (auto& t : tracks) {
+                    const float omega = two_pi * (t.freq_hz / sample_rate_f);
+                    const float cos_step = std::cos(omega);
+                    const float sin_step = std::sin(omega);
+                    float phase = t.demod_phase;
+                    float c = std::cos(phase);
+                    float s = std::sin(phase);
+                    float i_lp = t.demod_i_lp;
+                    float q_lp = t.demod_q_lp;
+                    float env_sum = 0.0f;
+                    for (size_t i = 0; i < hop; ++i) {
+                        const float x = hop_samples[i];
+                        const float i_mix = x * c;
+                        const float q_mix = -x * s;
+                        i_lp += kTrackDemodIQLpAlpha * (i_mix - i_lp);
+                        q_lp += kTrackDemodIQLpAlpha * (q_mix - q_lp);
+                        env_sum += std::sqrt(i_lp * i_lp + q_lp * q_lp);
+
+                        const float next_c = c * cos_step - s * sin_step;
+                        const float next_s = s * cos_step + c * sin_step;
+                        c = next_c;
+                        s = next_s;
+                    }
+                    phase = std::fmod(phase + (omega * static_cast<float>(hop)), two_pi);
+                    if (phase < 0.0f) {
+                        phase += two_pi;
+                    }
+                    t.demod_phase = phase;
+                    t.demod_i_lp = i_lp;
+                    t.demod_q_lp = q_lp;
+                    const float signal_env = std::max(1e-12f, env_sum / static_cast<float>(hop));
+
+                    const float noise_l_env = toneEnvelope(t.freq_hz - kTrackDemodNoiseOffsetHz);
+                    const float noise_h_env = toneEnvelope(t.freq_hz + kTrackDemodNoiseOffsetHz);
+                    const float noise_env = std::max(1e-12f, 0.5f * (noise_l_env + noise_h_env));
+
+                    if (t.demod_signal_ema <= 0.0f) {
+                        t.demod_signal_ema = signal_env;
+                    } else {
+                        t.demod_signal_ema = ((1.0f - kTrackDemodSignalAlpha) * t.demod_signal_ema) +
+                                             (kTrackDemodSignalAlpha * signal_env);
+                    }
+                    if (t.demod_noise_ema <= 0.0f) {
+                        t.demod_noise_ema = noise_env;
+                    } else {
+                        t.demod_noise_ema = ((1.0f - kTrackDemodNoiseAlpha) * t.demod_noise_ema) +
+                                            (kTrackDemodNoiseAlpha * noise_env);
+                    }
+
+                    const float safe_noise = std::max(1e-12f, t.demod_noise_ema);
+                    float refined_snr_db = 20.0f * std::log10(std::max(1e-12f, t.demod_signal_ema / safe_noise));
+                    if (!std::isfinite(refined_snr_db)) {
+                        refined_snr_db = t.snr_db;
+                    } else {
+                        refined_snr_db = std::clamp(refined_snr_db, -20.0f, 50.0f);
+                    }
+                    t.snr_db = refined_snr_db;
+                }
+
+                for (auto& obs : observations) {
+                    if (obs.snr_db <= -100.0f) {
+                        continue;
+                    }
+                    for (const auto& t : tracks) {
+                        if (t.id == obs.track_id) {
+                            obs.snr_db = t.snr_db;
+                            break;
+                        }
+                    }
+                }
+            }
             decoder_pool_.submit(observations);
+
+            std::vector<CarrierVisual> overlay;
+            overlay.reserve(tracks.size());
+            for (const auto& t : tracks) {
+                if (t.missed_frames > kWaterfallOverlayMissedFrames) {
+                    continue;
+                }
+                overlay.push_back(CarrierVisual{
+                    t.id,
+                    t.freq_hz,
+                    t.snr_db,
+                    t.missed_frames
+                });
+            }
+            {
+                std::lock_guard<std::mutex> lock(carrier_visual_mutex_);
+                carrier_visuals_ = std::move(overlay);
+            }
+            dsp_peak_count_.store(static_cast<int>(peaks.size()));
+            dsp_track_count_.store(static_cast<int>(tracks.size()));
+            dsp_observation_count_.store(static_cast<int>(observations.size()));
+
+            const uint64_t now_ms = monotonicMs();
+            if (last_dsp_summary_ms == 0 || (now_ms - last_dsp_summary_ms) >= kDspSummaryLogIntervalMs) {
+                std::string top_peaks = "none";
+                if (!peaks.empty()) {
+                    top_peaks.clear();
+                    const size_t top_n = std::min<size_t>(3, peaks.size());
+                    for (size_t i = 0; i < top_n; ++i) {
+                        char token[72];
+                        std::snprintf(token,
+                                      sizeof(token),
+                                      "%s%.0fHz/%0.1fdB",
+                                      i == 0 ? "" : " | ",
+                                      peaks[i].freq_hz,
+                                      peaks[i].snr_db);
+                        top_peaks += token;
+                    }
+                }
+
+                logDetectEvent("DSP frame=%llu noise=%0.1fdB peaks=%zu tracks=%zu obs=%zu top=%s",
+                               static_cast<unsigned long long>(frame_index),
+                               noise_floor_db,
+                               peaks.size(),
+                               tracks.size(),
+                               observations.size(),
+                               top_peaks.c_str());
+                last_dsp_summary_ms = now_ms;
+            }
 
             ++frame_index;
 
@@ -497,6 +1319,87 @@ void App::demoLoop() {
     }
 }
 
+bool App::startReplayThread() {
+    if (replay_running_.load()) {
+        return true;
+    }
+    if (settings_.replay_input_path.empty()) {
+        logInputEvent("Replay start requested with empty input path.");
+        return false;
+    }
+
+    std::ifstream probe(settings_.replay_input_path, std::ios::binary);
+    if (!probe.is_open()) {
+        logInputEvent("Replay file open failed: '%s'.",
+                      settings_.replay_input_path.c_str());
+        return false;
+    }
+    probe.seekg(0, std::ios::end);
+    const std::streamoff bytes = probe.tellg();
+    if (bytes <= 0) {
+        logInputEvent("Replay file '%s' is empty.", settings_.replay_input_path.c_str());
+        return false;
+    }
+
+    replay_finished_notified_ = false;
+    replay_running_.store(true);
+    replay_thread_ = std::thread(&App::replayLoop, this);
+    return true;
+}
+
+void App::stopReplayThread() {
+    replay_running_.store(false);
+    if (replay_thread_.joinable()) {
+        replay_thread_.join();
+    }
+}
+
+void App::replayLoop() {
+    std::ifstream input(settings_.replay_input_path, std::ios::binary);
+    if (!input.is_open()) {
+        logInputEvent("Replay thread failed to open '%s'.", settings_.replay_input_path.c_str());
+        replay_running_.store(false);
+        return;
+    }
+
+    const size_t chunk_samples = static_cast<size_t>(std::max(64, cfg_.hop_size));
+    std::vector<float> chunk(chunk_samples, 0.0f);
+    auto next_tick = std::chrono::steady_clock::now();
+
+    while (replay_running_.load()) {
+        input.read(reinterpret_cast<char*>(chunk.data()),
+                   static_cast<std::streamsize>(chunk.size() * sizeof(float)));
+        const std::streamsize got_bytes = input.gcount();
+        const size_t got_samples = got_bytes > 0
+                                       ? static_cast<size_t>(got_bytes) / sizeof(float)
+                                       : 0;
+
+        if (got_samples == 0) {
+            if (settings_.replay_loop) {
+                input.clear();
+                input.seekg(0, std::ios::beg);
+                if (!input.good()) {
+                    logInputEvent("Replay loop seek failed for '%s'.",
+                                  settings_.replay_input_path.c_str());
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+
+        audioSamplesCallback(chunk.data(), got_samples);
+
+        const auto delta = std::chrono::microseconds(
+            static_cast<int64_t>((static_cast<uint64_t>(got_samples) * 1000000ULL) /
+                                 static_cast<uint64_t>(cfg_.sample_rate)));
+        next_tick += delta;
+        std::this_thread::sleep_until(next_tick);
+    }
+
+    replay_running_.store(false);
+}
+
 float App::estimateNoiseFloor(const std::vector<float>& row_db) const {
     if (row_db.empty()) {
         return -120.0f;
@@ -512,18 +1415,22 @@ float App::estimateNoiseFloor(const std::vector<float>& row_db) const {
 
 std::vector<App::Peak> App::detectPeaks(const std::vector<float>& row_db, float noise_floor_db) const {
     std::vector<Peak> peaks;
-    if (row_db.size() < 3) {
+    if (row_db.size() < 5) {
         return peaks;
     }
 
     const float bin_hz = static_cast<float>(cfg_.sample_rate) / static_cast<float>(cfg_.fft_size);
 
-    for (size_t i = 1; i + 1 < row_db.size(); ++i) {
+    for (size_t i = 2; i + 2 < row_db.size(); ++i) {
         const float v = row_db[i];
         if (v < noise_floor_db + kPeakThresholdDb) {
             continue;
         }
         if (v < row_db[i - 1] || v < row_db[i + 1]) {
+            continue;
+        }
+        const float shoulder_db = std::max(row_db[i - 2], row_db[i + 2]);
+        if ((v - shoulder_db) < kPeakLocalProminenceDb) {
             continue;
         }
 
@@ -538,21 +1445,41 @@ std::vector<App::Peak> App::detectPeaks(const std::vector<float>& row_db, float 
         return a.snr_db > b.snr_db;
     });
 
-    if (peaks.size() > kPeakCap) {
-        peaks.resize(kPeakCap);
+    std::vector<Peak> filtered;
+    filtered.reserve(std::min(kPeakCap, peaks.size()));
+    for (const auto& peak : peaks) {
+        bool too_close = false;
+        for (const auto& kept : filtered) {
+            if (std::fabs(kept.freq_hz - peak.freq_hz) < kPeakMinSeparationHz) {
+                too_close = true;
+                break;
+            }
+        }
+        if (too_close) {
+            continue;
+        }
+        filtered.push_back(peak);
+        if (filtered.size() >= kPeakCap) {
+            break;
+        }
     }
 
-    return peaks;
+    return filtered;
 }
 
 std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<Peak>& peaks,
                                                              float noise_floor_db,
                                                              uint64_t frame_index,
                                                              std::vector<DspTrack>& tracks,
-                                                             int& next_track_id) const {
+                                                             int& next_track_id) {
+    (void)noise_floor_db;
     for (auto& track : tracks) {
         track.seen = false;
     }
+
+    const bool lock_enabled = channel_lock_enabled_.load();
+    const float lock_hz = channel_lock_hz_.load();
+    int lock_track_id = channel_lock_track_id_.load();
 
     std::vector<decoder::CarrierObservation> out;
     out.reserve(peaks.size() + tracks.size());
@@ -580,7 +1507,10 @@ std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<P
             t.snr_db = peak.snr_db;
 
             out.push_back({t.id, t.freq_hz, t.snr_db, frame_index});
-        } else if (static_cast<int>(tracks.size()) < cfg_.max_tracks) {
+        } else if (peak.snr_db >= kTrackSpawnSnrDb && static_cast<int>(tracks.size()) < cfg_.max_tracks) {
+            if (lock_enabled && std::fabs(peak.freq_hz - lock_hz) > kChannelLockSpawnWindowHz) {
+                continue;
+            }
             DspTrack t;
             t.id = next_track_id++;
             t.freq_hz = peak.freq_hz;
@@ -588,6 +1518,12 @@ std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<P
             t.seen = true;
             t.missed_frames = 0;
             tracks.push_back(t);
+
+            logDetectEvent("TRACK_NEW id=%d freq=%0.1fHz snr=%0.1fdB frame=%llu",
+                           t.id,
+                           t.freq_hz,
+                           t.snr_db,
+                           static_cast<unsigned long long>(frame_index));
 
             out.push_back({t.id, t.freq_hz, t.snr_db, frame_index});
         }
@@ -599,14 +1535,54 @@ std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<P
         }
 
         t.missed_frames++;
-        const float off_snr = noise_floor_db - 10.0f;
-        out.push_back({t.id, t.freq_hz, off_snr, frame_index});
+        if (t.missed_frames <= kTrackOffObsMaxMissedFrames) {
+            out.push_back({t.id, t.freq_hz, -120.0f, frame_index});
+        }
     }
 
-    tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const DspTrack& t) {
-                    return t.missed_frames > kTrackMaxMissedFrames;
-                }),
-                tracks.end());
+    if (lock_enabled) {
+        int best_id = 0;
+        float best_diff = kChannelLockTrackAssignHz;
+        for (const auto& t : tracks) {
+            const float diff = std::fabs(t.freq_hz - lock_hz);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_id = t.id;
+            }
+        }
+        lock_track_id = best_id;
+        channel_lock_track_id_.store(lock_track_id);
+    } else if (lock_track_id != 0) {
+        channel_lock_track_id_.store(0);
+        lock_track_id = 0;
+    }
+
+    if (lock_enabled) {
+        if (lock_track_id == 0) {
+            out.clear();
+        } else {
+            out.erase(std::remove_if(out.begin(),
+                                     out.end(),
+                                     [lock_track_id](const decoder::CarrierObservation& obs) {
+                                         return obs.track_id != lock_track_id;
+                                     }),
+                      out.end());
+        }
+    }
+
+    for (auto it = tracks.begin(); it != tracks.end();) {
+        if (it->missed_frames > kTrackMaxMissedFrames) {
+            logDetectEvent("TRACK_DROP id=%d freq=%0.1fHz last_snr=%0.1fdB missed=%d frame=%llu",
+                           it->id,
+                           it->freq_hz,
+                           it->snr_db,
+                           it->missed_frames,
+                           static_cast<unsigned long long>(frame_index));
+            it = tracks.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     return out;
 }
@@ -616,11 +1592,51 @@ void App::drainDecodeUpdates() {
     const uint32_t now_ms = SDL_GetTicks();
     while (decode_updates_.tryPop(update)) {
         auto& slot = track_display_[update.track_id];
+        const std::string previous_text = slot.text;
         slot.freq_hz = update.freq_hz;
         slot.snr_db = update.snr_db;
         slot.wpm = update.wpm;
         slot.text = update.text;
+        appendRollingTextHistory(slot.full_text, previous_text, update.text, kTrackFullTextMaxChars);
         slot.updated_ms = now_ms;
+
+        if (update.text.empty() || update.text == previous_text) {
+            continue;
+        }
+
+        const size_t text_len = update.text.size();
+        if (text_len < kDecodeLogMinChars) {
+            continue;
+        }
+
+        size_t last_len = 0;
+        if (const auto it = decode_log_last_len_.find(update.track_id); it != decode_log_last_len_.end()) {
+            last_len = it->second;
+        }
+        uint32_t last_ms = 0;
+        if (const auto it = decode_log_last_ms_.find(update.track_id); it != decode_log_last_ms_.end()) {
+            last_ms = it->second;
+        }
+
+        const bool grew = text_len >= (last_len + kDecodeLogGrowthChars);
+        const bool timed_out = (last_ms == 0) || ((now_ms - last_ms) >= kDecodeLogMinIntervalMs);
+        if (!grew && !timed_out) {
+            continue;
+        }
+
+        std::string tail = update.text;
+        if (tail.size() > kDecodeLogTailChars) {
+            tail = tail.substr(tail.size() - kDecodeLogTailChars);
+        }
+
+        logDetectEvent("DECODE id=%d freq=%0.1fHz snr=%0.1fdB wpm=%0.1f text='%s'",
+                       update.track_id,
+                       update.freq_hz,
+                       update.snr_db,
+                       update.wpm,
+                       tail.c_str());
+        decode_log_last_len_[update.track_id] = text_len;
+        decode_log_last_ms_[update.track_id] = now_ms;
     }
 }
 
@@ -628,6 +1644,8 @@ void App::pruneOldTrackDisplays(uint32_t now_ms) {
     constexpr uint32_t kStaleMs = 25000;
     for (auto it = track_display_.begin(); it != track_display_.end();) {
         if (now_ms > it->second.updated_ms && (now_ms - it->second.updated_ms) > kStaleMs) {
+            decode_log_last_ms_.erase(it->first);
+            decode_log_last_len_.erase(it->first);
             it = track_display_.erase(it);
         } else {
             ++it;
@@ -636,50 +1654,114 @@ void App::pruneOldTrackDisplays(uint32_t now_ms) {
 }
 
 void App::monitorLiveInput() {
-    if (using_demo_input_ || !waiting_for_live_callbacks_) {
+    if (using_demo_input_ || using_replay_input_ || !waiting_for_live_callbacks_.load()) {
         return;
     }
 
     const uint64_t now = monotonicMs();
-    if (now <= live_switch_started_ms_ || (now - live_switch_started_ms_) <= 1800) {
+    if (now <= live_switch_started_ms_ || (now - live_switch_started_ms_) <= kLiveCallbackTimeoutMs) {
         return;
     }
 
-    waiting_for_live_callbacks_ = false;
+    waiting_for_live_callbacks_.store(false);
+    if (last_audio_callback_ms_.load() > live_switch_started_ms_) {
+        logInputEvent("Callback arrived during timeout handling for '%s'; keeping stream active.",
+                      active_input_label_.c_str());
+        return;
+    }
     logInputEvent("No callbacks received for '%s' within timeout.",
                   active_input_label_.c_str());
 
-    if (restore_previous_live_on_timeout_) {
-        logInputEvent("Attempting auto-restore to previous live input '%s'.",
-                      previous_live_device_before_apply_.empty()
-                          ? "DEFAULT"
-                          : previous_live_device_before_apply_.c_str());
-        if (!resetAudioSubsystem()) {
-            active_input_label_ = "NO INPUT";
-            setSettingsStatus("RESTORE FAILED - AUDIO RESET ERROR", 5000);
-            logInputEvent("Auto-restore aborted: audio subsystem reset failed.");
-            restore_previous_live_on_timeout_ = false;
-            previous_live_device_before_apply_.clear();
+    const int device_status = audio_capture_.deviceStatus();
+    const uint32_t queued_bytes = audio_capture_.queuedAudioBytes();
+    logInputEvent("Timeout diagnostics: status=%d queued_bytes=%u",
+                  device_status,
+                  static_cast<unsigned>(queued_bytes));
+
+    if (no_callback_nudge_attempts_ < kNoCallbackNudgeMaxAttempts) {
+        ++no_callback_nudge_attempts_;
+        if (audio_capture_.nudge(kNoCallbackNudgeSettleMs)) {
+            const uint64_t retry_start_ms = monotonicMs();
+            live_switch_started_ms_ = retry_start_ms;
+            last_audio_callback_ms_.store(retry_start_ms);
+            waiting_for_live_callbacks_.store(true);
+            setSettingsStatus("NO CALLBACKS - RETRYING STREAM", 3500);
+            logInputEvent("Applied stream nudge %d/%d and re-armed callback wait.",
+                          no_callback_nudge_attempts_,
+                          kNoCallbackNudgeMaxAttempts);
             return;
         }
-        selected_input_name_ = previous_live_device_before_apply_;
-        settings_.input_device = selected_input_name_;
-        settings_.input_device_index = -1;
-
-        if (initAudioInput()) {
-            using_demo_input_ = false;
-            settings_.force_demo_input = false;
-            setSettingsStatus("NEW INPUT STALLED - RESTORED PREVIOUS", 5000);
-            logInputEvent("Restore succeeded.");
-        } else {
-            active_input_label_ = "NO INPUT";
-            setSettingsStatus("NEW INPUT STALLED - RESTORE FAILED", 5000);
-            logInputEvent("Restore failed.");
-        }
-    } else {
-        setSettingsStatus("LIVE INPUT HAS NO AUDIO CALLBACKS", 5000);
-        logInputEvent("No restore candidate available.");
+        logInputEvent("Stream nudge %d/%d failed: %s",
+                      no_callback_nudge_attempts_,
+                      kNoCallbackNudgeMaxAttempts,
+                      audio_capture_.lastError().c_str());
     }
+
+    if (!input_force_queue_mode_) {
+        input_force_queue_mode_ = true;
+        no_callback_nudge_attempts_ = 0;
+        no_callback_cold_reopen_attempts_ = 0;
+        logInputEvent("Selected input '%s' produced no callbacks in callback mode; retrying queued capture backend.",
+                      selectedInputLabel().c_str());
+        audio_capture_.stop();
+        if (initAudioInput()) {
+            setSettingsStatus("NO CALLBACKS - SWITCHED TO QUEUE BACKEND", 4500);
+            logInputEvent("Queued capture backend retry applied for selected input '%s'.",
+                          selectedInputLabel().c_str());
+            return;
+        }
+        logInputEvent("Queued capture backend retry failed for selected input '%s'.",
+                      selectedInputLabel().c_str());
+    }
+
+#ifndef _WIN32
+    if (!capture_clock_prime_attempted_) {
+        capture_clock_prime_attempted_ = true;
+        logInputEvent("Selected input '%s' still stalled. Trying duplex clock prime output.",
+                      selectedInputLabel().c_str());
+        if (ensureCaptureClockPrimed()) {
+            audio_capture_.stop();
+            if (initAudioInput()) {
+                setSettingsStatus("NO CALLBACKS - CLOCK PRIME RETRY", 4500);
+                logInputEvent("Clock-prime retry applied for selected input '%s'.",
+                              selectedInputLabel().c_str());
+                return;
+            }
+            logInputEvent("Clock-prime retry failed to reopen selected input '%s'.",
+                          selectedInputLabel().c_str());
+        }
+    }
+#endif
+
+    if (no_callback_cold_reopen_attempts_ < kNoCallbackColdReopenMaxAttempts) {
+        ++no_callback_cold_reopen_attempts_;
+        logInputEvent("Selected input '%s' stalled. Attempting cold reopen %d/%d.",
+                      selectedInputLabel().c_str(),
+                      no_callback_cold_reopen_attempts_,
+                      kNoCallbackColdReopenMaxAttempts);
+        audio_capture_.stop();
+        if (initAudioInput()) {
+            setSettingsStatus("NO CALLBACKS - RETRYING SELECTED INPUT", 4000);
+            logInputEvent("Cold reopen applied for selected input.");
+            return;
+        }
+        audio_capture_.stop();
+        if (initAudioInput()) {
+            setSettingsStatus("NO CALLBACKS - RETRYING SELECTED INPUT", 4000);
+            logInputEvent("Cold reopen retry applied for selected input.");
+            return;
+        }
+        logInputEvent("Cold reopen %d/%d failed for selected input '%s'.",
+                      no_callback_cold_reopen_attempts_,
+                      kNoCallbackColdReopenMaxAttempts,
+                      selectedInputLabel().c_str());
+    }
+
+    audio_capture_.stop();
+    active_input_label_ = "NO INPUT";
+    setSettingsStatus("SELECTED INPUT STALLED: " + selectedInputLabel(), 7000);
+    logInputEvent("Selected input '%s' stalled (no callbacks); no automatic failover performed.",
+                  selectedInputLabel().c_str());
 
     restore_previous_live_on_timeout_ = false;
     previous_live_device_before_apply_.clear();
@@ -784,85 +1866,84 @@ void App::cycleSelectedInput(int delta) {
 }
 
 bool App::applySelectedInput() {
-    const bool was_demo = using_demo_input_;
-    const bool had_previous_live = !was_demo && active_input_label_ != "NO INPUT";
-    const std::string previous_live = (!had_previous_live || active_input_label_ == "DEFAULT")
-                                          ? std::string{}
-                                          : active_input_label_;
-    const std::string previous_live_display = had_previous_live
-                                                  ? (previous_live.empty() ? "DEFAULT" : previous_live)
-                                                  : "NONE";
-
-    if (!was_demo && previous_live == selected_input_name_) {
-        setSettingsStatus("INPUT ALREADY ACTIVE");
-        logInputEvent("Apply skipped: '%s' already active.", selectedInputLabel().c_str());
-        return true;
-    }
-
-    logInputEvent("Apply requested. selected='%s', was_demo=%d, previous_live='%s'",
-                  selectedInputLabel().c_str(),
-                  was_demo ? 1 : 0,
-                  previous_live_display.c_str());
-
-    stopDemoThread();
-    waiting_for_live_callbacks_ = false;
-    restore_previous_live_on_timeout_ = false;
-    previous_live_device_before_apply_.clear();
-    if (!resetAudioSubsystem()) {
-        setSettingsStatus("AUDIO BACKEND RESET FAILED", 5000);
-        logInputEvent("Apply aborted: audio subsystem reset failed.");
+    if (using_replay_input_) {
+        setSettingsStatus("REPLAY MODE ACTIVE - LIVE APPLY DISABLED", 4500);
+        logInputEvent("Apply ignored while replay input is active.");
         return false;
     }
 
-    if (initAudioInput()) {
+    const bool was_demo = using_demo_input_;
+    const std::string selected_canonical = resolveInputName(selected_input_name_, input_devices_);
+    const std::string selected_canonical_label = inputNameLabel(selected_canonical);
+
+    logInputEvent("Apply requested. selected='%s' (resolved='%s'), was_demo=%d",
+                  selectedInputLabel().c_str(),
+                  selected_canonical_label.c_str(),
+                  was_demo ? 1 : 0);
+
+    stopDemoThread();
+    waiting_for_live_callbacks_.store(false);
+    restore_previous_live_on_timeout_ = false;
+    previous_live_device_before_apply_.clear();
+    no_callback_cold_reopen_attempts_ = 0;
+    input_force_queue_mode_ = false;
+    capture_clock_prime_attempted_ = false;
+
+    audio_capture_.stop();
+    bool apply_opened = initAudioInput();
+    if (!apply_opened) {
+        logInputEvent("Apply reopen failed on first attempt. Retrying once.");
+        audio_capture_.stop();
+        apply_opened = initAudioInput();
+    }
+    if (!apply_opened && !input_force_queue_mode_) {
+        input_force_queue_mode_ = true;
+        logInputEvent("Apply retry for selected input '%s' with queued capture backend.",
+                      selectedInputLabel().c_str());
+        audio_capture_.stop();
+        apply_opened = initAudioInput();
+        if (!apply_opened) {
+            logInputEvent("Apply queued-backend reopen failed on first attempt. Retrying once.");
+            audio_capture_.stop();
+            apply_opened = initAudioInput();
+        }
+    }
+
+#ifndef _WIN32
+    if (!apply_opened && !capture_clock_prime_attempted_) {
+        capture_clock_prime_attempted_ = true;
+        logInputEvent("Apply selected input '%s' still failed. Trying duplex clock prime output.",
+                      selectedInputLabel().c_str());
+        if (ensureCaptureClockPrimed()) {
+            audio_capture_.stop();
+            apply_opened = initAudioInput();
+            if (!apply_opened) {
+                logInputEvent("Apply retry after clock prime failed once; retrying open once more.");
+                audio_capture_.stop();
+                apply_opened = initAudioInput();
+            }
+        }
+    }
+#endif
+
+    if (apply_opened) {
         using_demo_input_ = false;
         settings_.force_demo_input = false;
-        if (had_previous_live) {
-            restore_previous_live_on_timeout_ = true;
-            previous_live_device_before_apply_ = previous_live;
-        }
-        setSettingsStatus("LIVE INPUT: " + selectedInputLabel());
-        logInputEvent("Apply succeeded: live input '%s'.", selectedInputLabel().c_str());
+        setSettingsStatus("LIVE INPUT: " + active_input_label_);
+        logInputEvent("Apply succeeded: live input '%s'.", active_input_label_.c_str());
         return true;
     }
 
     logInputEvent("Apply failed for selected input '%s'.", selectedInputLabel().c_str());
+    (void)was_demo;
 
-    if (had_previous_live) {
-        selected_input_name_ = previous_live;
-        settings_.input_device = selected_input_name_;
-        settings_.input_device_index = -1;
-        logInputEvent("Attempting immediate restore to previous input '%s'.",
-                      previous_live.empty() ? "DEFAULT" : previous_live.c_str());
-        if (!resetAudioSubsystem()) {
-            setSettingsStatus("RESTORE FAILED - AUDIO RESET ERROR", 5000);
-            logInputEvent("Immediate restore aborted: audio subsystem reset failed.");
-            return false;
-        }
-        if (initAudioInput()) {
-            using_demo_input_ = false;
-            settings_.force_demo_input = false;
-            setSettingsStatus("APPLY FAILED - RESTORED PREVIOUS INPUT", 5000);
-            logInputEvent("Immediate restore succeeded.");
-            return false;
-        }
-        logInputEvent("Immediate restore failed.");
-    }
-
-    if (was_demo) {
-        using_demo_input_ = true;
-        settings_.force_demo_input = true;
-        active_input_label_ = "DEMO";
-        startDemoThread();
-        setSettingsStatus("LIVE APPLY FAILED - STILL DEMO", 5000);
-        logInputEvent("Staying in demo mode after failed live apply.");
-    } else {
-        using_demo_input_ = false;
-        settings_.force_demo_input = false;
-        active_input_label_ = "NO INPUT";
-        setSettingsStatus("LIVE APPLY FAILED - NO ACTIVE INPUT", 5000);
-        logInputEvent("No active input after failed apply.");
-    }
+    audio_capture_.stop();
+    using_demo_input_ = false;
+    settings_.force_demo_input = false;
+    active_input_label_ = "NO INPUT";
+    setSettingsStatus("SELECTED INPUT FAILED: " + selectedInputLabel(), 7000);
+    logInputEvent("Selected input '%s' failed; no automatic failover performed.",
+                  selectedInputLabel().c_str());
     return false;
 }
 
@@ -888,7 +1969,7 @@ void App::adjustWaterfallGain(float delta_db) {
 }
 
 std::string App::selectedInputLabel() const {
-    return selected_input_name_.empty() ? "DEFAULT" : selected_input_name_;
+    return inputNameLabel(normalizeInputName(selected_input_name_));
 }
 
 void App::setSettingsStatus(std::string text, uint32_t ttl_ms) {
@@ -897,13 +1978,19 @@ void App::setSettingsStatus(std::string text, uint32_t ttl_ms) {
 }
 
 void App::toggleDemoMode() {
+    if (using_replay_input_) {
+        setSettingsStatus("REPLAY MODE ACTIVE - DEMO TOGGLE DISABLED", 4500);
+        logInputEvent("Demo toggle ignored while replay input is active.");
+        return;
+    }
+
     if (using_demo_input_) {
         settings_.force_demo_input = false;
         logInputEvent("Toggle demo -> attempting live apply.");
         applySelectedInput();
     } else {
         audio_capture_.stop();
-        waiting_for_live_callbacks_ = false;
+        waiting_for_live_callbacks_.store(false);
         restore_previous_live_on_timeout_ = false;
         previous_live_device_before_apply_.clear();
         using_demo_input_ = true;
@@ -913,6 +2000,23 @@ void App::toggleDemoMode() {
         setSettingsStatus("MODE: DEMO");
         logInputEvent("Switched to demo mode.");
     }
+}
+
+void App::setChannelLock(float freq_hz) {
+    const float clamped = std::clamp(freq_hz, cfg_.passband_low_hz, cfg_.passband_high_hz);
+    channel_lock_enabled_.store(true);
+    channel_lock_hz_.store(clamped);
+    channel_lock_track_id_.store(0);
+
+    char msg[96];
+    std::snprintf(msg, sizeof(msg), "LOCKED CHANNEL: %0.1F HZ (CLICK AGAIN TO CLEAR)", clamped);
+    setSettingsStatus(msg, 4500);
+}
+
+void App::clearChannelLock() {
+    channel_lock_enabled_.store(false);
+    channel_lock_track_id_.store(0);
+    setSettingsStatus("CHANNEL LOCK CLEARED", 3500);
 }
 
 App::SettingsUiLayout App::computeSettingsUiLayout(int rw, int rh) const {
@@ -1033,6 +2137,34 @@ void App::handleMouseDown(int x, int y, uint8_t button) {
         settings_window_open_ = true;
         refreshInputDevices();
         setSettingsStatus("SETTINGS OPEN");
+        return;
+    }
+
+    if (channel_lock_enabled_.load() && pointInRect(x, y, panel_clear_lock_button_)) {
+        clearChannelLock();
+        return;
+    }
+
+    if (pointInRect(x, y, ui_layout_.waterfall)) {
+        const SDL_Rect wf = ui_layout_.waterfall;
+        if (wf.w <= 1) {
+            return;
+        }
+
+        const float frac = std::clamp(static_cast<float>(x - wf.x) /
+                                          static_cast<float>(std::max(1, wf.w - 1)),
+                                      0.0f,
+                                      1.0f);
+        const float freq_hz =
+            cfg_.passband_low_hz + frac * (cfg_.passband_high_hz - cfg_.passband_low_hz);
+
+        const bool was_locked = channel_lock_enabled_.load();
+        const float prev_hz = channel_lock_hz_.load();
+        if (was_locked && std::fabs(prev_hz - freq_hz) <= kChannelLockToggleWindowHz) {
+            clearChannelLock();
+        } else {
+            setChannelLock(freq_hz);
+        }
     }
 }
 
@@ -1172,13 +2304,51 @@ void App::renderHeader() {
     font_.drawText(renderer_, 18, 12, title, SDL_Color{210, 230, 255, 255}, 2);
 
     const uint64_t dropped = dropped_input_samples_.load();
+    const uint32_t now_ms = SDL_GetTicks();
+    int decoded_active = 0;
+    for (const auto& [id, d] : track_display_) {
+        (void)id;
+        if (d.text.empty()) {
+            continue;
+        }
+        if (now_ms >= d.updated_ms && (now_ms - d.updated_ms) <= kDecodedTrackActiveMs) {
+            decoded_active++;
+        }
+    }
+
     std::string mode = using_demo_input_ ? "INPUT: DEMO" : ("INPUT: " + active_input_label_);
     mode += "   DROP:" + std::to_string(dropped);
+    if (channel_lock_enabled_.load()) {
+        char lock_buf[40];
+        std::snprintf(lock_buf, sizeof(lock_buf), "   LOCK:%0.0FHZ", channel_lock_hz_.load());
+        mode += lock_buf;
+    }
     if (font_.measureTextWidth(mode, 1) > (rw - 36)) {
         mode = using_demo_input_ ? "DEMO   DROP:" : "LIVE   DROP:";
         mode += std::to_string(dropped);
+        if (channel_lock_enabled_.load()) {
+            char lock_buf[24];
+            std::snprintf(lock_buf, sizeof(lock_buf), " L:%0.0F", channel_lock_hz_.load());
+            mode += lock_buf;
+        }
     }
     font_.drawText(renderer_, 18, 34, mode, SDL_Color{120, 180, 250, 255}, 1);
+
+    std::string stats = "PEAKS:" + std::to_string(std::max(0, dsp_peak_count_.load()));
+    stats += "  TRACKS:" + std::to_string(std::max(0, dsp_track_count_.load()));
+    stats += "  OBS:" + std::to_string(std::max(0, dsp_observation_count_.load()));
+    stats += "  DECODERS:" + std::to_string(decoded_active);
+    const int stats_w = font_.measureTextWidth(stats, 1);
+    if (stats_w < (rw / 2)) {
+        font_.drawText(renderer_, rw - 18 - stats_w, 34, stats, SDL_Color{146, 230, 186, 255}, 1);
+    } else {
+        std::string compact = "T:" + std::to_string(std::max(0, dsp_track_count_.load()));
+        compact += " O:" + std::to_string(std::max(0, dsp_observation_count_.load()));
+        compact += " D:" + std::to_string(decoded_active);
+        compact += " P:" + std::to_string(std::max(0, dsp_peak_count_.load()));
+        const int compact_w = font_.measureTextWidth(compact, 1);
+        font_.drawText(renderer_, rw - 18 - compact_w, 34, compact, SDL_Color{146, 230, 186, 255}, 1);
+    }
 }
 
 void App::renderHotkeyBar() {
@@ -1215,7 +2385,7 @@ void App::renderHotkeyBar() {
 
     std::string hint = settings_window_open_
                            ? "MOUSE: DEVICE < > APPLY  MODE TOGGLE  GAIN +/-  REFRESH SAVE  ESC CLOSE"
-                           : "CLICK OPEN SETTINGS (OR PRESS F1). ESC QUITS.";
+                           : "CLICK WATERFALL TO LOCK. USE CLEAR LOCK BUTTON TO RESUME ALL. CLICK SETTINGS (OR F1). ESC QUITS.";
 
     const int hint_x = hotkey_settings_button_.x + hotkey_settings_button_.w + 10;
     int max_chars = std::max(4, (rw - hint_x - 8) / 6);
@@ -1243,9 +2413,205 @@ void App::renderWaterfall() {
     SDL_SetRenderDrawColor(renderer_, 60, 76, 102, 255);
     SDL_RenderDrawRect(renderer_, &dst);
 
+    std::vector<CarrierVisual> overlay;
+    {
+        std::lock_guard<std::mutex> lock(carrier_visual_mutex_);
+        overlay = carrier_visuals_;
+    }
+    std::sort(overlay.begin(), overlay.end(), [](const CarrierVisual& a, const CarrierVisual& b) {
+        return a.snr_db > b.snr_db;
+    });
+    if (static_cast<int>(overlay.size()) > kWaterfallOverlayTrackCap) {
+        overlay.resize(static_cast<size_t>(kWaterfallOverlayTrackCap));
+    }
+
+    int mouse_x = 0;
+    int mouse_y = 0;
+    SDL_GetMouseState(&mouse_x, &mouse_y);
+    const bool mouse_inside_waterfall = pointInRect(mouse_x, mouse_y, dst);
+    int hovered_marker_id = 0;
+    float hovered_marker_freq_hz = 0.0f;
+    int hovered_marker_x = 0;
+    const std::string* hovered_marker_text = nullptr;
+    int hovered_marker_dx = 9999;
+
+    const float passband_span_hz = std::max(1.0f, cfg_.passband_high_hz - cfg_.passband_low_hz);
+    const uint32_t now_ms = SDL_GetTicks();
+    int vertical_labels_drawn = 0;
+    constexpr int kMaxVerticalLabels = 14;
+    constexpr int kVerticalGlyphScale = 2;
+    constexpr int kVerticalGlyphStep = 13;
+    constexpr int kVerticalTextChars = 14;
+    for (const auto& marker : overlay) {
+        float frac = (marker.freq_hz - cfg_.passband_low_hz) / passband_span_hz;
+        frac = std::clamp(frac, 0.0f, 1.0f);
+        const int x = dst.x + static_cast<int>(std::lround(frac * static_cast<float>(std::max(1, dst.w - 1))));
+
+        const float age = std::clamp(static_cast<float>(marker.missed_frames) /
+                                         static_cast<float>(kWaterfallOverlayMissedFrames),
+                                     0.0f,
+                                     1.0f);
+        const uint8_t r = static_cast<uint8_t>(82.0f - (age * 22.0f));
+        const uint8_t g = static_cast<uint8_t>(236.0f - (age * 62.0f));
+        const uint8_t b = static_cast<uint8_t>(164.0f - (age * 54.0f));
+        const uint8_t a = static_cast<uint8_t>(232.0f - (age * 128.0f));
+        SDL_SetRenderDrawColor(renderer_, r, g, b, a);
+        SDL_RenderDrawLine(renderer_, x, dst.y + 1, x, dst.y + dst.h - 2);
+        if (dst.w > 320) {
+            SDL_RenderDrawLine(renderer_, x - 1, dst.y + 1, x - 1, dst.y + dst.h - 2);
+            SDL_RenderDrawLine(renderer_, x + 1, dst.y + 1, x + 1, dst.y + dst.h - 2);
+        }
+
+        SDL_Rect cap{x - 3, dst.y + 1, 7, 7};
+        SDL_RenderFillRect(renderer_, &cap);
+
+        if (mouse_inside_waterfall) {
+            const int dx = std::abs(mouse_x - x);
+            if (dx <= 5 && dx < hovered_marker_dx) {
+                hovered_marker_dx = dx;
+                hovered_marker_id = marker.id;
+                hovered_marker_freq_hz = marker.freq_hz;
+                hovered_marker_x = x;
+                hovered_marker_text = nullptr;
+                const auto track_it = track_display_.find(marker.id);
+                if (track_it != track_display_.end()) {
+                    const TrackDisplay& track = track_it->second;
+                    if (!track.full_text.empty()) {
+                        hovered_marker_text = &track.full_text;
+                    } else if (!track.text.empty()) {
+                        hovered_marker_text = &track.text;
+                    }
+                }
+            }
+        }
+
+        if (dst.w > 260 && marker.missed_frames <= kWaterfallLabelMissedFrames) {
+            char label[16];
+            std::snprintf(label, sizeof(label), "T%02d", marker.id);
+            font_.drawText(renderer_, x + 5, dst.y + 3, label, SDL_Color{178, 250, 210, 255}, 1);
+
+            if (vertical_labels_drawn < kMaxVerticalLabels) {
+                const auto track_it = track_display_.find(marker.id);
+                if (track_it != track_display_.end()) {
+                    const TrackDisplay& track = track_it->second;
+                    if (!track.text.empty() &&
+                        now_ms >= track.updated_ms &&
+                        (now_ms - track.updated_ms) <= kWaterfallTextStaleMs) {
+                        const std::string vertical_text = compactDecodedText(track.text, kVerticalTextChars);
+                        if (!vertical_text.empty()) {
+                            const int x_text = std::clamp(x + 6, dst.x + 4, dst.x + dst.w - 20);
+                            int y_text = dst.y + 16 + ((vertical_labels_drawn % 3) * 8);
+                            for (char ch : vertical_text) {
+                                if (y_text > (dst.y + dst.h - 14)) {
+                                    break;
+                                }
+                                const std::string glyph(1, ch);
+                                font_.drawText(renderer_,
+                                               x_text,
+                                               y_text,
+                                               glyph,
+                                               SDL_Color{216, 250, 198, static_cast<uint8_t>(235 - (age * 120.0f))},
+                                               kVerticalGlyphScale);
+                                y_text += kVerticalGlyphStep;
+                            }
+                            vertical_labels_drawn++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (channel_lock_enabled_.load()) {
+        const float lock_hz = std::clamp(channel_lock_hz_.load(), cfg_.passband_low_hz, cfg_.passband_high_hz);
+        float frac = (lock_hz - cfg_.passband_low_hz) / passband_span_hz;
+        frac = std::clamp(frac, 0.0f, 1.0f);
+        const int x_lock = dst.x + static_cast<int>(std::lround(frac * static_cast<float>(std::max(1, dst.w - 1))));
+
+        SDL_SetRenderDrawColor(renderer_, 255, 226, 108, 255);
+        SDL_RenderDrawLine(renderer_, x_lock, dst.y + 1, x_lock, dst.y + dst.h - 2);
+        SDL_SetRenderDrawColor(renderer_, 255, 174, 66, 255);
+        SDL_RenderDrawLine(renderer_, x_lock - 1, dst.y + 1, x_lock - 1, dst.y + dst.h - 2);
+        SDL_RenderDrawLine(renderer_, x_lock + 1, dst.y + 1, x_lock + 1, dst.y + dst.h - 2);
+        char lock_label[24];
+        std::snprintf(lock_label, sizeof(lock_label), "LOCK %0.0FHZ", lock_hz);
+        font_.drawText(renderer_, std::clamp(x_lock + 6, dst.x + 4, dst.x + dst.w - 86),
+                       dst.y + dst.h - 18,
+                       lock_label,
+                       SDL_Color{255, 231, 142, 255},
+                       1);
+    }
+
+    if (hovered_marker_id > 0) {
+        SDL_SetRenderDrawColor(renderer_, 255, 243, 156, 255);
+        SDL_RenderDrawLine(renderer_, hovered_marker_x, dst.y + 1, hovered_marker_x, dst.y + dst.h - 2);
+
+        if (hovered_marker_text && !hovered_marker_text->empty()) {
+            constexpr int kTipPad = 6;
+            constexpr int kTipTitleH = 14;
+            constexpr int kTipLineH = 12;
+            constexpr size_t kTipMaxLines = 7;
+            const int tip_w = std::clamp(dst.w / 2, 220, 460);
+            const size_t tip_cols = static_cast<size_t>(std::max(24, (tip_w - (kTipPad * 2)) / 6));
+
+            std::string hover_text = normalizeDecodedText(*hovered_marker_text);
+            if (hover_text.empty()) {
+                hover_text = *hovered_marker_text;
+            }
+            std::vector<std::string> wrapped =
+                wrapMonospaceText(hover_text, tip_cols, kTipMaxLines + 1);
+            bool truncated = false;
+            if (wrapped.size() > kTipMaxLines) {
+                wrapped.resize(kTipMaxLines);
+                truncated = true;
+            }
+            if (wrapped.empty()) {
+                wrapped.emplace_back("(NO DECODED TEXT)");
+            }
+
+            const int tip_h =
+                (kTipPad * 2) + kTipTitleH + (static_cast<int>(wrapped.size()) * kTipLineH) + (truncated ? kTipLineH : 0);
+            int tip_x = mouse_x + 12;
+            int tip_y = mouse_y + 12;
+            if (tip_x + tip_w > dst.x + dst.w - 4) {
+                tip_x = mouse_x - tip_w - 12;
+            }
+            if (tip_y + tip_h > dst.y + dst.h - 4) {
+                tip_y = mouse_y - tip_h - 12;
+            }
+            tip_x = std::clamp(tip_x, dst.x + 4, dst.x + dst.w - tip_w - 4);
+            tip_y = std::clamp(tip_y, dst.y + 4, dst.y + dst.h - tip_h - 4);
+
+            SDL_Rect tip_rect{tip_x, tip_y, tip_w, tip_h};
+            SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(renderer_, 6, 10, 16, 238);
+            SDL_RenderFillRect(renderer_, &tip_rect);
+            SDL_SetRenderDrawColor(renderer_, 90, 146, 208, 255);
+            SDL_RenderDrawRect(renderer_, &tip_rect);
+
+            char tip_title[96];
+            std::snprintf(tip_title,
+                          sizeof(tip_title),
+                          "TRACK T%02d %4.0FHZ",
+                          hovered_marker_id,
+                          hovered_marker_freq_hz);
+            font_.drawText(renderer_, tip_rect.x + kTipPad, tip_rect.y + kTipPad, tip_title, SDL_Color{160, 228, 255, 255}, 1);
+
+            int ty = tip_rect.y + kTipPad + kTipTitleH;
+            for (const auto& line : wrapped) {
+                font_.drawText(renderer_, tip_rect.x + kTipPad, ty, line, SDL_Color{235, 240, 245, 255}, 1);
+                ty += kTipLineH;
+            }
+            if (truncated) {
+                font_.drawText(renderer_, tip_rect.x + kTipPad, ty, "...", SDL_Color{172, 186, 204, 255}, 1);
+            }
+        }
+    }
+
     const int label_y = std::max(kHeaderHeight + 4, dst.y - 22);
-    font_.drawText(renderer_, dst.x, label_y,
-                   "WATERFALL 300-3300 HZ", SDL_Color{175, 220, 255, 255}, 1);
+    std::string wf_label = "WATERFALL 300-3300 HZ  |  CW DETECTORS: ";
+    wf_label += std::to_string(std::max(0, dsp_track_count_.load()));
+    font_.drawText(renderer_, dst.x, label_y, wf_label, SDL_Color{175, 220, 255, 255}, 1);
 }
 
 void App::renderTrackPanel() {
@@ -1257,7 +2623,45 @@ void App::renderTrackPanel() {
     SDL_RenderDrawRect(renderer_, &panel);
 
     font_.drawText(renderer_, panel.x + 10, panel.y + 10,
-                   "ACTIVE DECODE TRACKS", SDL_Color{255, 223, 140, 255}, 1);
+                   "CW TRACKS + LIKELIHOOD", SDL_Color{255, 223, 140, 255}, 1);
+    const bool lock_enabled = channel_lock_enabled_.load();
+    if (lock_enabled) {
+        const std::string clear_lock_label = "CLEAR LOCK";
+        const int button_w = std::max(88, font_.measureTextWidth(clear_lock_label, 1) + 14);
+        panel_clear_lock_button_ = SDL_Rect{
+            panel.x + panel.w - button_w - 10,
+            panel.y + 8,
+            button_w,
+            20
+        };
+        SDL_SetRenderDrawColor(renderer_, 88, 126, 176, 255);
+        SDL_RenderFillRect(renderer_, &panel_clear_lock_button_);
+        SDL_SetRenderDrawColor(renderer_, 118, 164, 220, 255);
+        SDL_RenderDrawRect(renderer_, &panel_clear_lock_button_);
+        font_.drawText(renderer_,
+                       panel_clear_lock_button_.x + 7,
+                       panel_clear_lock_button_.y + 7,
+                       clear_lock_label,
+                       SDL_Color{234, 245, 255, 255},
+                       1);
+
+        char lock_line[96];
+        const int lock_track = channel_lock_track_id_.load();
+        char track_label[12];
+        if (lock_track > 0) {
+            std::snprintf(track_label, sizeof(track_label), "%d", lock_track);
+        } else {
+            std::snprintf(track_label, sizeof(track_label), "--");
+        }
+        std::snprintf(lock_line,
+                      sizeof(lock_line),
+                      "LOCKED: %0.0FHZ  TRACK:%s",
+                      channel_lock_hz_.load(),
+                      track_label);
+        font_.drawText(renderer_, panel.x + 10, panel.y + 20, lock_line, SDL_Color{255, 231, 142, 255}, 1);
+    } else {
+        panel_clear_lock_button_ = SDL_Rect{0, 0, 0, 0};
+    }
 
     struct Row {
         int id = 0;
@@ -1277,17 +2681,207 @@ void App::renderTrackPanel() {
         return a.display.updated_ms > b.display.updated_ms;
     });
 
-    const int rows_top = panel.y + 34;
-    const int rows_bottom = panel.y + panel.h - 12;
-    const int available_h = std::max(0, rows_bottom - rows_top);
-    const int max_rows = std::max(1, available_h / 34);
-    const int max_chars = std::max(8, (panel.w - 20) / 6);
+    struct LikelyRow {
+        int id = 0;
+        float score = 0.0f;
+        std::string tags;
+        std::string text;
+        std::string full_text;
+        TrackDisplay display;
+    };
 
-    int y = rows_top;
+    std::vector<LikelyRow> likely_rows;
+    likely_rows.reserve(rows.size());
+    for (const auto& row : rows) {
+        const std::string& source_text = row.display.full_text.empty() ? row.display.text : row.display.full_text;
+        LikelyCwScore score = scoreLikelyCwText(source_text, row.display.snr_db, row.display.wpm);
+        const bool has_keyword_hit = score.matched_patterns > 0;
+        const bool strong_generic = score.score >= 7.0f &&
+                                    row.display.snr_db >= 8.5f &&
+                                    score.normalized_text.size() >= 8;
+        if (!has_keyword_hit && !strong_generic) {
+            continue;
+        }
+        if (has_keyword_hit && score.has_strong_keyword && score.score < 4.6f) {
+            continue;
+        }
+        if (has_keyword_hit && !score.has_strong_keyword && score.score < 6.6f) {
+            continue;
+        }
+        if (!has_keyword_hit && score.score < 7.0f) {
+            continue;
+        }
+        if (score.match_tags.empty()) {
+            score.match_tags = "GEN";
+        }
+        likely_rows.push_back(LikelyRow{
+            row.id,
+            score.score,
+            score.match_tags,
+            score.normalized_text,
+            score.normalized_text,
+            row.display
+        });
+    }
+
+    std::sort(likely_rows.begin(), likely_rows.end(), [](const LikelyRow& a, const LikelyRow& b) {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        return a.display.updated_ms > b.display.updated_ms;
+    });
+
+    const int content_top = panel.y + (lock_enabled ? 46 : 34);
+    const int content_bottom = panel.y + panel.h - 12;
+    const int content_h = std::max(0, content_bottom - content_top);
+    int likely_h = std::clamp(content_h / 3, 72, 136);
+    if (content_h < 210) {
+        likely_h = std::max(56, content_h / 2);
+    }
+    const int likely_top = content_top;
+    const int min_likely_bottom = std::min(content_bottom, likely_top + 40);
+    const int max_likely_bottom = std::max(min_likely_bottom, content_bottom - 44);
+    const int likely_bottom = std::clamp(likely_top + likely_h, min_likely_bottom, max_likely_bottom);
+
+    const int max_chars = std::max(8, (panel.w - 20) / 6);
+    const auto fitRight = [max_chars](const std::string& text) {
+        if (static_cast<int>(text.size()) <= max_chars) {
+            return text;
+        }
+        return text.substr(text.size() - static_cast<size_t>(max_chars));
+    };
+    const auto fitLeft = [max_chars](const std::string& text) {
+        if (static_cast<int>(text.size()) <= max_chars) {
+            return text;
+        }
+        return text.substr(0, static_cast<size_t>(max_chars));
+    };
+
+    int mouse_x = 0;
+    int mouse_y = 0;
+    SDL_GetMouseState(&mouse_x, &mouse_y);
+    const bool mouse_inside_panel = pointInRect(mouse_x, mouse_y, panel);
+    int hovered_track_id = 0;
+    const std::string* hovered_full_text = nullptr;
+    SDL_Rect hovered_row_rect{0, 0, 0, 0};
+
+    font_.drawText(renderer_, panel.x + 10, likely_top, "LIKELY VALID CW", SDL_Color{146, 230, 186, 255}, 1);
+    int y = likely_top + 14;
+    const int likely_row_h = 28;
+    const int max_likely_rows = std::max(1, (likely_bottom - y) / likely_row_h);
+    int likely_shown = 0;
+    for (const auto& row : likely_rows) {
+        if (likely_shown >= max_likely_rows) {
+            break;
+        }
+
+        const SDL_Rect row_rect{panel.x + 8, y - 1, panel.w - 16, likely_row_h - 1};
+        const bool row_hovered = mouse_inside_panel && pointInRect(mouse_x, mouse_y, row_rect);
+        if (row_hovered) {
+            hovered_track_id = row.id;
+            hovered_full_text = &row.full_text;
+            hovered_row_rect = row_rect;
+            SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(renderer_, 48, 74, 108, 155);
+            SDL_RenderFillRect(renderer_, &row_rect);
+            SDL_SetRenderDrawColor(renderer_, 84, 128, 184, 210);
+            SDL_RenderDrawRect(renderer_, &row_rect);
+        }
+
+        char meta_line[192];
+        std::snprintf(meta_line,
+                      sizeof(meta_line),
+                      "T%02d SC%0.1f %4.0fHZ HIT:%s",
+                      row.id,
+                      row.score,
+                      row.display.freq_hz,
+                      row.tags.c_str());
+        font_.drawText(renderer_,
+                       panel.x + 10,
+                       y,
+                       fitLeft(meta_line),
+                       row_hovered ? SDL_Color{168, 228, 255, 255} : SDL_Color{118, 204, 244, 255},
+                       1);
+        y += 14;
+
+        font_.drawText(renderer_,
+                       panel.x + 10,
+                       y,
+                       fitRight(row.text),
+                       row_hovered ? SDL_Color{255, 252, 225, 255} : SDL_Color{232, 238, 244, 255},
+                       1);
+        y += 14;
+        likely_shown++;
+    }
+    if (likely_shown == 0) {
+        std::vector<CarrierVisual> carriers;
+        {
+            std::lock_guard<std::mutex> lock(carrier_visual_mutex_);
+            carriers = carrier_visuals_;
+        }
+        std::sort(carriers.begin(), carriers.end(), [](const CarrierVisual& a, const CarrierVisual& b) {
+            return a.snr_db > b.snr_db;
+        });
+
+        int fy = likely_top + 16;
+        int shown_raw = 0;
+        for (const auto& c : carriers) {
+            if (shown_raw >= 3) {
+                break;
+            }
+            if (c.missed_frames > 2) {
+                continue;
+            }
+            char line[128];
+            std::snprintf(line,
+                          sizeof(line),
+                          "T%02d RAW %4.0fHZ SNR %0.1f (NO TEXT)",
+                          c.id,
+                          c.freq_hz,
+                          c.snr_db);
+            font_.drawText(renderer_, panel.x + 10, fy, fitLeft(line), SDL_Color{118, 204, 244, 255}, 1);
+            fy += 14;
+            shown_raw++;
+        }
+
+        if (shown_raw == 0) {
+            font_.drawText(renderer_, panel.x + 10, likely_top + 16,
+                           "NO STRONG CW CANDIDATES YET",
+                           SDL_Color{118, 128, 142, 255},
+                           1);
+        }
+    }
+
+    SDL_SetRenderDrawColor(renderer_, 52, 68, 96, 255);
+    SDL_RenderDrawLine(renderer_,
+                       panel.x + 8,
+                       likely_bottom,
+                       panel.x + panel.w - 8,
+                       likely_bottom);
+
+    const int tracks_top = likely_bottom + 8;
+    font_.drawText(renderer_, panel.x + 10, tracks_top, "ALL ACTIVE TRACKS", SDL_Color{255, 223, 140, 255}, 1);
+    y = tracks_top + 14;
+    const int track_row_h = 32;
+    const int max_rows = std::max(1, (content_bottom - y) / track_row_h);
+
     int shown = 0;
     for (const auto& row : rows) {
-        if (shown >= max_rows || y > rows_bottom) {
+        if (shown >= max_rows || y > content_bottom) {
             break;
+        }
+
+        const SDL_Rect row_rect{panel.x + 8, y - 1, panel.w - 16, track_row_h - 1};
+        const bool row_hovered = mouse_inside_panel && pointInRect(mouse_x, mouse_y, row_rect);
+        if (row_hovered) {
+            hovered_track_id = row.id;
+            hovered_full_text = row.display.full_text.empty() ? &row.display.text : &row.display.full_text;
+            hovered_row_rect = row_rect;
+            SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(renderer_, 48, 74, 108, 155);
+            SDL_RenderFillRect(renderer_, &row_rect);
+            SDL_SetRenderDrawColor(renderer_, 84, 128, 184, 210);
+            SDL_RenderDrawRect(renderer_, &row_rect);
         }
 
         char line[256];
@@ -1297,24 +2891,86 @@ void App::renderTrackPanel() {
                       row.display.freq_hz,
                       row.display.snr_db,
                       row.display.wpm);
-        std::string meta = line;
-        if (static_cast<int>(meta.size()) > max_chars) {
-            meta = meta.substr(0, static_cast<size_t>(max_chars));
-        }
-        font_.drawText(renderer_, panel.x + 10, y, meta, SDL_Color{125, 205, 255, 255}, 1);
+        font_.drawText(renderer_,
+                       panel.x + 10,
+                       y,
+                       fitLeft(line),
+                       row_hovered ? SDL_Color{168, 228, 255, 255} : SDL_Color{125, 205, 255, 255},
+                       1);
         y += 14;
 
-        std::string text = row.display.text;
-        if (static_cast<int>(text.size()) > max_chars) {
-            text = text.substr(text.size() - static_cast<size_t>(max_chars));
+        const std::string& source_text = row.display.full_text.empty() ? row.display.text : row.display.full_text;
+        std::string text = normalizeDecodedText(source_text);
+        if (text.empty()) {
+            text = source_text;
         }
-        font_.drawText(renderer_, panel.x + 10, y, text, SDL_Color{235, 240, 245, 255}, 1);
+        text = fitRight(text);
+        font_.drawText(renderer_,
+                       panel.x + 10,
+                       y,
+                       text,
+                       row_hovered ? SDL_Color{255, 252, 225, 255} : SDL_Color{235, 240, 245, 255},
+                       1);
         y += 18;
         shown++;
     }
 
+    if (hovered_full_text && !hovered_full_text->empty()) {
+        constexpr int kTipPad = 6;
+        constexpr int kTipTitleH = 14;
+        constexpr int kTipLineH = 12;
+        constexpr size_t kTipMaxLines = 8;
+        const int tip_w = std::max(160, panel.w - 16);
+        const size_t tip_cols = static_cast<size_t>(std::max(20, (tip_w - (kTipPad * 2)) / 6));
+
+        std::vector<std::string> wrapped =
+            wrapMonospaceText(*hovered_full_text, tip_cols, kTipMaxLines + 1);
+        bool truncated = false;
+        if (wrapped.size() > kTipMaxLines) {
+            wrapped.resize(kTipMaxLines);
+            truncated = true;
+        }
+        if (wrapped.empty()) {
+            wrapped.emplace_back("(NO DECODED TEXT)");
+        }
+
+        const int tip_h =
+            (kTipPad * 2) + kTipTitleH + (static_cast<int>(wrapped.size()) * kTipLineH) + (truncated ? kTipLineH : 0);
+        const int tip_x = panel.x + 8;
+        int tip_y = hovered_row_rect.y + hovered_row_rect.h + 4;
+        if (tip_y + tip_h > panel.y + panel.h - 8) {
+            tip_y = hovered_row_rect.y - tip_h - 4;
+        }
+        tip_y = std::clamp(tip_y, panel.y + 28, panel.y + panel.h - tip_h - 8);
+
+        SDL_Rect tip_rect{tip_x, tip_y, tip_w, tip_h};
+        SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer_, 6, 10, 16, 238);
+        SDL_RenderFillRect(renderer_, &tip_rect);
+        SDL_SetRenderDrawColor(renderer_, 90, 146, 208, 255);
+        SDL_RenderDrawRect(renderer_, &tip_rect);
+
+        char tip_title[96];
+        std::snprintf(tip_title, sizeof(tip_title), "TRACK T%02d FULL CW TEXT", hovered_track_id);
+        font_.drawText(renderer_,
+                       tip_rect.x + kTipPad,
+                       tip_rect.y + kTipPad,
+                       tip_title,
+                       SDL_Color{160, 228, 255, 255},
+                       1);
+
+        int ty = tip_rect.y + kTipPad + kTipTitleH;
+        for (const auto& line_text : wrapped) {
+            font_.drawText(renderer_, tip_rect.x + kTipPad, ty, line_text, SDL_Color{235, 240, 245, 255}, 1);
+            ty += kTipLineH;
+        }
+        if (truncated) {
+            font_.drawText(renderer_, tip_rect.x + kTipPad, ty, "...", SDL_Color{172, 186, 204, 255}, 1);
+        }
+    }
+
     if (shown == 0) {
-        font_.drawText(renderer_, panel.x + 10, panel.y + 40,
+        font_.drawText(renderer_, panel.x + 10, tracks_top + 18,
                        "NO DECODED TEXT YET", SDL_Color{130, 140, 160, 255}, 1);
     }
 }

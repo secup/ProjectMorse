@@ -60,6 +60,16 @@ Input diagnostics:
   - `[ProjectMorse/Input]` for app-level selection/apply/restore decisions
   - `[ProjectMorse/AudioCapture]` for SDL device open/close and negotiated formats
 
+## Known issue (queued for revisit)
+- Date noted: February 14, 2026.
+- Symptom: applying/reopening a live input can leave capture stuck after successful open (`Opened ...` appears, but no callbacks/audio data arrive, waterfall freezes).
+- Repro (current): start live capture, open settings, select `DEFAULT` (or same physical input), click `APPLY`.
+- Current diagnostic signature:
+  - `No callbacks received ... within timeout`
+  - `Timeout diagnostics: status=1 queued_bytes=0`
+- Impact: live input can end in `NO INPUT` after retries/restore attempts.
+- Workaround for now: restart app to resume live capture.
+
 ## Dependencies
 - CMake >= 3.20
 - C++20 compiler

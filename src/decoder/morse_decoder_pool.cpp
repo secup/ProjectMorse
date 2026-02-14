@@ -8,9 +8,29 @@ namespace projectmorse::decoder {
 
 namespace {
 
-constexpr float kSnrOn = 9.0f;
-constexpr float kSnrOff = 5.0f;
+constexpr float kMinPulseSnrDb = 9.8f;
+constexpr int kMinPulseFrames = 3;
+constexpr float kSnrEmaAlpha = 0.18f;
 constexpr float kFramesPerSecond = 100.0f;  // 10 ms hop.
+
+constexpr float kAdaptiveSnrOnMinDb = 8.8f;
+constexpr float kAdaptiveSnrOnMaxDb = 28.0f;
+constexpr float kAdaptiveSnrOffMinDb = 7.2f;
+constexpr float kAdaptiveSnrOffMaxDb = 26.0f;
+constexpr float kAdaptiveMinSpreadDb = 4.0f;
+constexpr float kAdaptiveOnFraction = 0.36f;
+constexpr float kAdaptiveOffFraction = 0.22f;
+constexpr float kAdaptiveMinHysteresisDb = 0.8f;
+constexpr float kSnrFloorRiseAlpha = 0.025f;
+constexpr float kSnrPeakFallAlpha = 0.035f;
+constexpr int kKeyOnDebounceFrames = 2;
+constexpr int kKeyOffDebounceFrames = 1;
+constexpr std::array<float, 5> kMatchedPulseTaps{{1.0f, 2.0f, 3.0f, 2.0f, 1.0f}};
+constexpr float kMatchedPulseTapNorm = 9.0f;
+constexpr size_t kBeamWidth = 4;
+constexpr size_t kBeamMaxSymbolLen = 6;
+constexpr float kBeamBranchFloor = 0.05f;
+constexpr float kCharConfidenceMargin = 0.22f;
 
 const std::unordered_map<std::string, char>& morseMap() {
     static const std::unordered_map<std::string, char> kMap = {
@@ -136,35 +156,130 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
         }
     }
 
-    const bool keyed_now = state.key_down ? (obs.snr_db >= kSnrOff) : (obs.snr_db >= kSnrOn);
+    const bool has_valid_snr = obs.snr_db > -100.0f;
+    if (has_valid_snr) {
+        if (state.snr_ema_db < -100.0f) {
+            state.snr_ema_db = obs.snr_db;
+        } else {
+            state.snr_ema_db = ((1.0f - kSnrEmaAlpha) * state.snr_ema_db) + (kSnrEmaAlpha * obs.snr_db);
+        }
+
+        if (state.snr_floor_db < -100.0f) {
+            state.snr_floor_db = obs.snr_db;
+        } else if (obs.snr_db < state.snr_floor_db) {
+            state.snr_floor_db = obs.snr_db;
+        } else {
+            state.snr_floor_db += kSnrFloorRiseAlpha * (obs.snr_db - state.snr_floor_db);
+        }
+
+        if (state.snr_peak_db < -100.0f) {
+            state.snr_peak_db = obs.snr_db;
+        } else if (obs.snr_db > state.snr_peak_db) {
+            state.snr_peak_db = obs.snr_db;
+        } else {
+            state.snr_peak_db += kSnrPeakFallAlpha * (obs.snr_db - state.snr_peak_db);
+        }
+
+        if (state.snr_peak_db < (state.snr_floor_db + 1.0f)) {
+            state.snr_peak_db = state.snr_floor_db + 1.0f;
+        }
+    }
+
+    const float floor_db = (state.snr_floor_db > -100.0f)
+                               ? state.snr_floor_db
+                               : std::max(0.0f, state.snr_ema_db - kAdaptiveMinSpreadDb);
+    const float peak_db = (state.snr_peak_db > -100.0f)
+                              ? state.snr_peak_db
+                              : std::max(floor_db + kAdaptiveMinSpreadDb, state.snr_ema_db);
+    const float spread_db = std::max(kAdaptiveMinSpreadDb, peak_db - floor_db);
+
+    if (has_valid_snr) {
+        const float residual = std::max(0.0f, state.snr_ema_db - floor_db);
+        state.matched_hist[static_cast<size_t>(state.matched_hist_pos)] = residual;
+        state.matched_hist_pos = (state.matched_hist_pos + 1) % static_cast<int>(state.matched_hist.size());
+        state.matched_hist_count =
+            std::min(static_cast<int>(state.matched_hist.size()), state.matched_hist_count + 1);
+
+        float matched_residual = residual;
+        if (state.matched_hist_count == static_cast<int>(state.matched_hist.size())) {
+            matched_residual = 0.0f;
+            const int oldest = state.matched_hist_pos;
+            for (size_t i = 0; i < kMatchedPulseTaps.size(); ++i) {
+                const int idx = (oldest + static_cast<int>(i)) % static_cast<int>(state.matched_hist.size());
+                matched_residual += state.matched_hist[static_cast<size_t>(idx)] * kMatchedPulseTaps[i];
+            }
+            matched_residual /= kMatchedPulseTapNorm;
+        }
+        state.matched_metric_db = floor_db + matched_residual;
+    } else if (state.matched_metric_db > -100.0f) {
+        state.matched_metric_db -= 1.6f;
+    }
+
+    if (state.matched_metric_db < -120.0f) {
+        state.matched_metric_db = -120.0f;
+    }
+    const float snr_for_keying = has_valid_snr ? state.matched_metric_db : -120.0f;
+
+    float snr_on = floor_db + (spread_db * kAdaptiveOnFraction);
+    float snr_off = floor_db + (spread_db * kAdaptiveOffFraction);
+
+    snr_on = std::clamp(snr_on, kAdaptiveSnrOnMinDb, kAdaptiveSnrOnMaxDb);
+    snr_off = std::clamp(snr_off, kAdaptiveSnrOffMinDb, kAdaptiveSnrOffMaxDb);
+    if (snr_off > (snr_on - kAdaptiveMinHysteresisDb)) {
+        snr_off = snr_on - kAdaptiveMinHysteresisDb;
+    }
 
     DecodeUpdate pending_update;
     bool emit = false;
 
-    if (keyed_now) {
-        if (!state.key_down) {
-            maybeFinalizeGap(state, obs, emit ? nullptr : &pending_update);
-            if (!pending_update.text.empty()) {
-                emit = true;
-            }
+    const bool wants_key_down = state.key_down ? (snr_for_keying >= snr_off) : (snr_for_keying >= snr_on);
 
-            state.key_down = true;
-            state.on_frames = 1;
-            state.off_frames = 0;
-            state.char_committed_this_gap = false;
-            state.word_committed_this_gap = false;
-        } else {
+    if (state.key_down) {
+        if (wants_key_down) {
+            state.key_off_streak = 0;
+            state.key_on_streak = 0;
             state.on_frames++;
+            state.pulse_peak_snr_db = std::max(state.pulse_peak_snr_db, snr_for_keying);
+        } else {
+            state.key_off_streak++;
+            if (state.key_off_streak >= kKeyOffDebounceFrames) {
+                addSymbolFromPulse(state, state.pulse_peak_snr_db);
+                state.key_down = false;
+                state.off_frames = 1;
+                state.on_frames = 0;
+                state.pulse_peak_snr_db = -120.0f;
+                state.char_committed_this_gap = false;
+                state.word_committed_this_gap = false;
+                state.key_off_streak = 0;
+                state.key_on_streak = 0;
+            } else {
+                // Hold current key-down state through short dropouts.
+                state.on_frames++;
+            }
         }
     } else {
-        if (state.key_down) {
-            addSymbolFromPulse(state);
-            state.key_down = false;
-            state.off_frames = 1;
-            state.on_frames = 0;
-            state.char_committed_this_gap = false;
-            state.word_committed_this_gap = false;
+        if (wants_key_down) {
+            state.key_on_streak++;
+            state.key_off_streak = 0;
+            if (state.key_on_streak >= kKeyOnDebounceFrames) {
+                maybeFinalizeGap(state, obs, emit ? nullptr : &pending_update);
+                if (!pending_update.text.empty()) {
+                    emit = true;
+                }
+
+                state.key_down = true;
+                state.on_frames = 1;
+                state.off_frames = 0;
+                state.pulse_peak_snr_db = snr_for_keying;
+                state.char_committed_this_gap = false;
+                state.word_committed_this_gap = false;
+                state.key_on_streak = 0;
+            } else {
+                // Keep building the OFF gap until key-down is confirmed.
+                state.off_frames++;
+            }
         } else {
+            state.key_on_streak = 0;
             state.off_frames++;
         }
 
@@ -196,24 +311,54 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
         return;
     }
 
-    const int char_gap = std::max(3, static_cast<int>(std::lround(3.0f * state.dot_frames)));
-    const int word_gap = std::max(7, static_cast<int>(std::lround(7.0f * state.dot_frames)));
+    const float dot = std::max(2.0f, state.dot_frames);
+    const int char_gap = std::max(3, static_cast<int>(std::lround(2.8f * dot)));
+    const int word_gap = std::max(7, static_cast<int>(std::lround(6.4f * dot)));
 
-    if (!state.symbol.empty() && !state.char_committed_this_gap && state.off_frames >= char_gap) {
-        const char ch = decodeSymbol(state.symbol);
-        state.text.push_back(ch);
-        state.symbol.clear();
-        state.char_committed_this_gap = true;
+    if (!state.beam.empty() && !state.char_committed_this_gap && state.off_frames >= char_gap) {
+        char best_char = '?';
+        float best_score = -1e9f;
+        float second_score = -1e9f;
 
-        if (state.text.size() > 120) {
-            state.text.erase(0, state.text.size() - 120);
+        for (const auto& hyp : state.beam) {
+            if (hyp.symbol.empty()) {
+                continue;
+            }
+            const char ch = decodeSymbol(hyp.symbol);
+            if (ch == '?') {
+                continue;
+            }
+            if (hyp.score > best_score) {
+                second_score = best_score;
+                best_score = hyp.score;
+                best_char = ch;
+            } else if (hyp.score > second_score) {
+                second_score = hyp.score;
+            }
         }
 
-        out->track_id = obs.track_id;
-        out->freq_hz = obs.freq_hz;
-        out->snr_db = obs.snr_db;
-        out->wpm = estimateWpm(state.dot_frames);
-        out->text = state.text;
+        const float margin = best_score - second_score;
+        const bool confident = (best_char != '?') &&
+                               (second_score <= -1e8f || margin >= kCharConfidenceMargin);
+        if (confident) {
+            state.text.push_back(best_char);
+        }
+
+        state.beam.clear();
+        state.beam.push_back(CarrierState::SymbolHypothesis{{}, 0.0f});
+        state.char_committed_this_gap = true;
+
+        if (confident) {
+            if (state.text.size() > 120) {
+                state.text.erase(0, state.text.size() - 120);
+            }
+
+            out->track_id = obs.track_id;
+            out->freq_hz = obs.freq_hz;
+            out->snr_db = obs.snr_db;
+            out->wpm = estimateWpm(state.dot_frames);
+            out->text = state.text;
+        }
     }
 
     if (!state.word_committed_this_gap && state.off_frames >= word_gap && !state.text.empty()) {
@@ -233,16 +378,91 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
     }
 }
 
-void MorseDecoderPool::addSymbolFromPulse(CarrierState& state) {
+void MorseDecoderPool::addSymbolFromPulse(CarrierState& state, float pulse_peak_snr_db) {
+    if (state.on_frames < kMinPulseFrames) {
+        return;
+    }
+    if (pulse_peak_snr_db < kMinPulseSnrDb) {
+        return;
+    }
+
     const float pulse = static_cast<float>(std::max(1, state.on_frames));
     const float dot = std::max(2.0f, state.dot_frames);
+    const float dah = std::max(dot * 2.4f, state.dah_frames);
+    const float split = 0.5f * (dot + dah);
 
-    if (pulse < (2.2f * dot)) {
-        state.symbol.push_back('.');
-        state.dot_frames = 0.8f * dot + 0.2f * pulse;
+    const float dot_err = std::fabs(pulse - dot) / std::max(1.0f, dot);
+    const float dah_err = std::fabs(pulse - dah) / std::max(1.0f, dah);
+    float dot_score = std::max(0.0f, 1.0f - dot_err);
+    float dah_score = std::max(0.0f, 1.0f - dah_err);
+    const float snr_bonus = std::clamp((pulse_peak_snr_db - kMinPulseSnrDb) * 0.05f, 0.0f, 0.7f);
+    dot_score += snr_bonus;
+    dah_score += snr_bonus;
+
+    if (state.beam.empty()) {
+        state.beam.push_back(CarrierState::SymbolHypothesis{{}, 0.0f});
+    }
+
+    std::vector<CarrierState::SymbolHypothesis> expanded;
+    expanded.reserve(state.beam.size() * 2);
+    for (const auto& hyp : state.beam) {
+        if (hyp.symbol.size() >= kBeamMaxSymbolLen) {
+            continue;
+        }
+        if (dot_score >= kBeamBranchFloor) {
+            CarrierState::SymbolHypothesis next = hyp;
+            next.symbol.push_back('.');
+            next.score += dot_score;
+            expanded.push_back(std::move(next));
+        }
+        if (dah_score >= kBeamBranchFloor) {
+            CarrierState::SymbolHypothesis next = hyp;
+            next.symbol.push_back('-');
+            next.score += dah_score;
+            expanded.push_back(std::move(next));
+        }
+    }
+
+    if (expanded.empty()) {
+        for (const auto& hyp : state.beam) {
+            CarrierState::SymbolHypothesis next = hyp;
+            next.symbol.push_back((pulse <= split) ? '.' : '-');
+            next.score += std::max(dot_score, dah_score);
+            expanded.push_back(std::move(next));
+        }
+    }
+
+    std::sort(expanded.begin(), expanded.end(), [](const auto& a, const auto& b) {
+        return a.score > b.score;
+    });
+
+    std::vector<CarrierState::SymbolHypothesis> unique;
+    unique.reserve(std::min(kBeamWidth, expanded.size()));
+    for (const auto& hyp : expanded) {
+        bool dup = false;
+        for (const auto& kept : unique) {
+            if (kept.symbol == hyp.symbol) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        unique.push_back(hyp);
+        if (unique.size() >= kBeamWidth) {
+            break;
+        }
+    }
+    state.beam = std::move(unique);
+
+    if (pulse <= split) {
+        state.dot_frames = 0.82f * dot + 0.18f * pulse;
+        state.dah_frames = std::max(state.dah_frames, state.dot_frames * 2.8f);
     } else {
-        state.symbol.push_back('-');
-        state.dot_frames = 0.9f * dot + 0.1f * (pulse / 3.0f);
+        state.dah_frames = 0.84f * dah + 0.16f * pulse;
+        const float dot_from_dah = std::max(2.0f, state.dah_frames / 3.0f);
+        state.dot_frames = 0.92f * dot + 0.08f * dot_from_dah;
     }
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -47,18 +48,34 @@ public:
 
 private:
     struct CarrierState {
+        struct SymbolHypothesis {
+            std::string symbol;
+            float score = 0.0f;
+        };
+
         bool key_down = false;
+        int key_on_streak = 0;
+        int key_off_streak = 0;
         int on_frames = 0;
         int off_frames = 0;
         float dot_frames = 6.0f;
+        float dah_frames = 18.0f;
         bool char_committed_this_gap = false;
         bool word_committed_this_gap = false;
+        float pulse_peak_snr_db = -120.0f;
+        float snr_ema_db = -120.0f;
+        float snr_floor_db = -120.0f;
+        float snr_peak_db = -120.0f;
+        float matched_metric_db = -120.0f;
+        std::array<float, 5> matched_hist{};
+        int matched_hist_count = 0;
+        int matched_hist_pos = 0;
 
         uint64_t last_frame = 0;
         float last_freq_hz = 0.0f;
         float last_snr_db = 0.0f;
 
-        std::string symbol;
+        std::vector<SymbolHypothesis> beam;
         std::string text;
     };
 
@@ -73,7 +90,7 @@ private:
     void workerLoop(size_t worker_index);
     void processObservation(size_t worker_index, const CarrierObservation& obs);
     void maybeFinalizeGap(CarrierState& state, const CarrierObservation& obs, DecodeUpdate* out);
-    void addSymbolFromPulse(CarrierState& state);
+    void addSymbolFromPulse(CarrierState& state, float pulse_peak_snr_db);
     char decodeSymbol(const std::string& symbol) const;
 
     static float estimateWpm(float dot_frames);

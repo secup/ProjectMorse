@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <limits>
 #include <string>
 
@@ -15,9 +16,30 @@ void printUsage(const char* exe_name) {
                  "  --list-inputs             List capture input devices and exit.\n"
                  "  --input-device <name>     Select capture device by exact name.\n"
                  "  --input-index <index>     Select capture device by index from --list-inputs.\n"
+                 "  --input-file <file.f32>   Replay float32 mono samples from file.\n"
+                 "  --replay-loop             Loop replay file continuously.\n"
                  "  --demo                    Force demo signal source instead of live capture.\n"
+                 "  -rec [file]               Record received float32 samples to file.\n"
+                 "  --rec-file <file>         Record received float32 samples to file.\n"
                  "  -h, --help                Show this help.\n",
                  exe_name);
+}
+
+std::string defaultRecordingPath() {
+    std::time_t now = std::time(nullptr);
+    std::tm local_tm{};
+#if defined(_WIN32)
+    localtime_s(&local_tm, &now);
+#else
+    localtime_r(&now, &local_tm);
+#endif
+
+    char name[96];
+    std::strftime(name,
+                  sizeof(name),
+                  "projectmorse_capture_%Y%m%d_%H%M%S.f32",
+                  &local_tm);
+    return name;
 }
 
 bool parseNonNegativeInt(const char* text, int* out) {
@@ -77,6 +99,38 @@ int main(int argc, char** argv) {
             settings.force_demo_input = true;
             continue;
         }
+        if (arg == "--input-file") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--input-file requires a value.\n");
+                return 1;
+            }
+            settings.replay_input_path = argv[++i];
+            continue;
+        }
+        if (arg == "--replay-loop") {
+            settings.replay_loop = true;
+            continue;
+        }
+        if (arg == "-rec" || arg == "--rec") {
+            settings.record_input_samples = true;
+            if (i + 1 < argc) {
+                const std::string next = argv[i + 1];
+                if (!next.empty() && next[0] != '-') {
+                    settings.record_output_path = next;
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (arg == "--rec-file") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--rec-file requires a value.\n");
+                return 1;
+            }
+            settings.record_input_samples = true;
+            settings.record_output_path = argv[++i];
+            continue;
+        }
         if (arg == "--input-device") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--input-device requires a value.\n");
@@ -111,6 +165,22 @@ int main(int argc, char** argv) {
     if (!settings.input_device.empty() && settings.input_device_index >= 0) {
         std::fprintf(stderr, "Use either --input-device or --input-index, not both.\n");
         return 1;
+    }
+    if (settings.force_demo_input && !settings.replay_input_path.empty()) {
+        std::fprintf(stderr, "Use either --demo or --input-file, not both.\n");
+        return 1;
+    }
+    if (settings.replay_loop && settings.replay_input_path.empty()) {
+        std::fprintf(stderr, "--replay-loop requires --input-file.\n");
+        return 1;
+    }
+    if (!settings.replay_input_path.empty() &&
+        (!settings.input_device.empty() || settings.input_device_index >= 0)) {
+        std::fprintf(stderr, "--input-file cannot be combined with --input-device/--input-index.\n");
+        return 1;
+    }
+    if (settings.record_input_samples && settings.record_output_path.empty()) {
+        settings.record_output_path = defaultRecordingPath();
     }
 
     projectmorse::core::App app(settings);
