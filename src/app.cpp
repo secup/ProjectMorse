@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace projectmorse::core {
 
@@ -28,7 +29,11 @@ constexpr uint32_t kUiFpsDelayMs = 16;
 }  // namespace
 
 App::App()
-    : audio_ring_(static_cast<size_t>(cfg_.sample_rate * 20)),
+    : App(Settings{}) {}
+
+App::App(Settings settings)
+    : settings_(std::move(settings)),
+      audio_ring_(static_cast<size_t>(cfg_.sample_rate * 20)),
       fft_engine_(static_cast<size_t>(cfg_.fft_size)) {
     const float bin_hz = static_cast<float>(cfg_.sample_rate) / static_cast<float>(cfg_.fft_size);
     fft_start_bin_ = std::max(0, static_cast<int>(std::ceil(cfg_.passband_low_hz / bin_hz)));
@@ -58,8 +63,13 @@ bool App::init() {
 
     initDecoderPool();
 
-    if (!initAudioInput()) {
+    if (settings_.force_demo_input) {
         using_demo_input_ = true;
+        active_input_label_ = "DEMO";
+        startDemoThread();
+    } else if (!initAudioInput()) {
+        using_demo_input_ = true;
+        active_input_label_ = "DEMO";
         startDemoThread();
     }
 
@@ -144,13 +154,33 @@ bool App::initAudioInput() {
     audio_cfg.channels = 1;
     audio_cfg.frames_per_buffer = cfg_.hop_size;
 
+    if (!settings_.input_device.empty()) {
+        audio_cfg.input_device = settings_.input_device;
+    } else if (settings_.input_device_index >= 0) {
+        const auto devices = audio::AudioCapture::listInputDevices();
+        if (static_cast<size_t>(settings_.input_device_index) >= devices.size()) {
+            std::fprintf(stderr,
+                         "Requested input device index %d is out of range. Available devices: %zu\n",
+                         settings_.input_device_index,
+                         devices.size());
+            return false;
+        }
+        audio_cfg.input_device = devices[static_cast<size_t>(settings_.input_device_index)];
+    }
+
+    active_input_label_ = audio_cfg.input_device.empty() ? "DEFAULT" : audio_cfg.input_device;
+
     const bool started = audio_capture_.start(audio_cfg,
                                               [this](const float* samples, size_t count) {
                                                   audioSamplesCallback(samples, count);
                                               });
     if (!started) {
+        const std::string target = audio_cfg.input_device.empty()
+                                       ? "default input device"
+                                       : ("input device \"" + audio_cfg.input_device + "\"");
         std::fprintf(stderr,
-                     "Audio capture unavailable (%s), switching to demo signal source.\n",
+                     "Audio capture unavailable on %s (%s), switching to demo signal source.\n",
+                     target.c_str(),
                      audio_capture_.lastError().c_str());
         return false;
     }
@@ -551,7 +581,7 @@ void App::renderHeader() {
     font_.drawText(renderer_, 18, 12, title, SDL_Color{210, 230, 255, 255}, 2);
 
     const uint64_t dropped = dropped_input_samples_.load();
-    std::string mode = using_demo_input_ ? "INPUT: DEMO" : "INPUT: LIVE";
+    std::string mode = using_demo_input_ ? "INPUT: DEMO" : ("INPUT: " + active_input_label_);
     mode += "   DROP:" + std::to_string(dropped);
     if (font_.measureTextWidth(mode, 1) > (rw - 36)) {
         mode = using_demo_input_ ? "DEMO   DROP:" : "LIVE   DROP:";

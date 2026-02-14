@@ -21,6 +21,25 @@ cmake --build build -j
 ./build/projectmorse
 ```
 
+## Audio Input Settings
+Choose capture input at startup without editing code:
+
+```bash
+# List input devices
+./build/projectmorse --list-inputs
+
+# Select by index from --list-inputs
+./build/projectmorse --input-index 0
+
+# Select by exact device name
+./build/projectmorse --input-device "Built-in Audio Analog Stereo"
+
+# Force synthetic demo source (no live audio capture)
+./build/projectmorse --demo
+```
+
+Use `./build/projectmorse --help` to view all options.
+
 ## Dependencies
 - CMake >= 3.20
 - C++20 compiler

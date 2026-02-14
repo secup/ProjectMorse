@@ -21,7 +21,14 @@ namespace projectmorse::core {
 
 class App {
 public:
+    struct Settings {
+        std::string input_device;
+        int input_device_index = -1;
+        bool force_demo_input = false;
+    };
+
     App();
+    explicit App(Settings settings);
     ~App();
 
     App(const App&) = delete;
@@ -104,6 +111,7 @@ private:
     UiLayout computeLayout() const;
 
     Config cfg_;
+    Settings settings_;
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
@@ -118,6 +126,7 @@ private:
 
     audio::AudioCapture audio_capture_;
     bool using_demo_input_ = false;
+    std::string active_input_label_ = "DEFAULT";
 
     SpscRingBuffer<float> audio_ring_;
     std::atomic<uint64_t> dropped_input_samples_{0};
