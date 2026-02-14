@@ -40,6 +40,15 @@ Choose capture input at startup without editing code:
 
 Use `./build/projectmorse --help` to view all options.
 
+In-app settings panel (right side):
+- `Left/Right` cycles available input devices.
+- `Enter` applies the selected device immediately.
+- `D` toggles demo mode on/off.
+- `R` refreshes the device list.
+- `S` saves settings.
+
+Settings are persisted to SDL's pref path (`settings.ini`) and reloaded on next launch.
+
 ## Dependencies
 - CMake >= 3.20
 - C++20 compiler

@@ -108,7 +108,19 @@ private:
     void renderHeader();
     void renderWaterfall();
     void renderTrackPanel();
+    void renderSettingsPanel(const SDL_Rect& panel);
     UiLayout computeLayout() const;
+
+    void handleKeyDown(SDL_Keycode key);
+
+    void loadPersistedSettings();
+    bool savePersistedSettings();
+
+    void refreshInputDevices();
+    void cycleSelectedInput(int delta);
+    bool applySelectedInput();
+    std::string selectedInputLabel() const;
+    void setSettingsStatus(std::string text, uint32_t ttl_ms = 3000);
 
     Config cfg_;
     Settings settings_;
@@ -127,6 +139,13 @@ private:
     audio::AudioCapture audio_capture_;
     bool using_demo_input_ = false;
     std::string active_input_label_ = "DEFAULT";
+    std::vector<std::string> input_devices_;
+    std::string selected_input_name_;
+    std::string settings_file_path_ = "projectmorse_settings.ini";
+    std::string settings_status_;
+    uint32_t settings_status_until_ms_ = 0;
+    bool cli_input_override_ = false;
+    bool cli_demo_override_ = false;
 
     SpscRingBuffer<float> audio_ring_;
     std::atomic<uint64_t> dropped_input_samples_{0};

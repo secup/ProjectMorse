@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <utility>
 
@@ -23,8 +25,25 @@ constexpr int kPreferredPanelWidth = 420;
 constexpr int kMinPanelWidth = 220;
 constexpr int kMinWaterfallWidth = 360;
 constexpr int kMinSectionHeight = 90;
+constexpr int kSettingsPanelHeight = 108;
+constexpr int kSettingsPanelPad = 8;
 
 constexpr uint32_t kUiFpsDelayMs = 16;
+
+std::string trim(std::string value) {
+    auto not_space = [](unsigned char ch) { return !std::isspace(ch); };
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
+    value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
+    return value;
+}
+
+bool parseBoolSetting(std::string value) {
+    value = trim(std::move(value));
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value == "1" || value == "true" || value == "yes" || value == "on";
+}
 
 }  // namespace
 
@@ -35,6 +54,10 @@ App::App(Settings settings)
     : settings_(std::move(settings)),
       audio_ring_(static_cast<size_t>(cfg_.sample_rate * 20)),
       fft_engine_(static_cast<size_t>(cfg_.fft_size)) {
+    cli_input_override_ = !settings_.input_device.empty() || settings_.input_device_index >= 0;
+    cli_demo_override_ = settings_.force_demo_input;
+    selected_input_name_ = settings_.input_device;
+
     const float bin_hz = static_cast<float>(cfg_.sample_rate) / static_cast<float>(cfg_.fft_size);
     fft_start_bin_ = std::max(0, static_cast<int>(std::ceil(cfg_.passband_low_hz / bin_hz)));
     fft_end_bin_ = std::max(fft_start_bin_ + 1,
@@ -56,6 +79,22 @@ bool App::init() {
     if (!initSdl()) {
         return false;
     }
+
+    loadPersistedSettings();
+    refreshInputDevices();
+
+    if (settings_.input_device.empty() && settings_.input_device_index >= 0) {
+        if (static_cast<size_t>(settings_.input_device_index) < input_devices_.size()) {
+            settings_.input_device = input_devices_[static_cast<size_t>(settings_.input_device_index)];
+        } else {
+            std::fprintf(stderr,
+                         "Requested input device index %d is out of range. Available devices: %zu\n",
+                         settings_.input_device_index,
+                         input_devices_.size());
+            settings_.input_device_index = -1;
+        }
+    }
+    selected_input_name_ = settings_.input_device;
 
     if (!initTexture()) {
         return false;
@@ -88,8 +127,12 @@ int App::run() {
         while (SDL_PollEvent(&ev) == 1) {
             if (ev.type == SDL_QUIT) {
                 running_.store(false);
-            } else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) {
-                running_.store(false);
+            } else if (ev.type == SDL_KEYDOWN) {
+                if (ev.key.keysym.sym == SDLK_ESCAPE) {
+                    running_.store(false);
+                } else {
+                    handleKeyDown(ev.key.keysym.sym);
+                }
             }
         }
 
@@ -132,6 +175,12 @@ bool App::initSdl() {
         return false;
     }
 
+    char* pref_path = SDL_GetPrefPath("ProjectMorse", "ProjectMorse");
+    if (pref_path) {
+        settings_file_path_ = std::string(pref_path) + "settings.ini";
+        SDL_free(pref_path);
+    }
+
     return true;
 }
 
@@ -153,22 +202,9 @@ bool App::initAudioInput() {
     audio_cfg.sample_rate = cfg_.sample_rate;
     audio_cfg.channels = 1;
     audio_cfg.frames_per_buffer = cfg_.hop_size;
+    audio_cfg.input_device = selected_input_name_;
 
-    if (!settings_.input_device.empty()) {
-        audio_cfg.input_device = settings_.input_device;
-    } else if (settings_.input_device_index >= 0) {
-        const auto devices = audio::AudioCapture::listInputDevices();
-        if (static_cast<size_t>(settings_.input_device_index) >= devices.size()) {
-            std::fprintf(stderr,
-                         "Requested input device index %d is out of range. Available devices: %zu\n",
-                         settings_.input_device_index,
-                         devices.size());
-            return false;
-        }
-        audio_cfg.input_device = devices[static_cast<size_t>(settings_.input_device_index)];
-    }
-
-    active_input_label_ = audio_cfg.input_device.empty() ? "DEFAULT" : audio_cfg.input_device;
+    active_input_label_ = selectedInputLabel();
 
     const bool started = audio_capture_.start(audio_cfg,
                                               [this](const float* samples, size_t count) {
@@ -177,7 +213,7 @@ bool App::initAudioInput() {
     if (!started) {
         const std::string target = audio_cfg.input_device.empty()
                                        ? "default input device"
-                                       : ("input device \"" + audio_cfg.input_device + "\"");
+                                       : ("input device \"" + selectedInputLabel() + "\"");
         std::fprintf(stderr,
                      "Audio capture unavailable on %s (%s), switching to demo signal source.\n",
                      target.c_str(),
@@ -202,6 +238,10 @@ void App::initDecoderPool() {
 
 void App::shutdown() {
     running_.store(false);
+
+    if (!settings_file_path_.empty()) {
+        savePersistedSettings();
+    }
 
     stopDspThread();
     stopDemoThread();
@@ -502,6 +542,162 @@ void App::pruneOldTrackDisplays(uint32_t now_ms) {
     }
 }
 
+void App::loadPersistedSettings() {
+    if (settings_file_path_.empty()) {
+        return;
+    }
+
+    std::ifstream input(settings_file_path_);
+    if (!input.is_open()) {
+        return;
+    }
+
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto comment_pos = line.find('#');
+        if (comment_pos != std::string::npos) {
+            line.erase(comment_pos);
+        }
+
+        line = trim(std::move(line));
+        if (line.empty()) {
+            continue;
+        }
+
+        const auto eq_pos = line.find('=');
+        if (eq_pos == std::string::npos) {
+            continue;
+        }
+
+        const std::string key = trim(line.substr(0, eq_pos));
+        const std::string value = trim(line.substr(eq_pos + 1));
+        if (key == "input_device" && !cli_input_override_) {
+            settings_.input_device = value;
+            settings_.input_device_index = -1;
+        } else if ((key == "prefer_demo" || key == "force_demo") && !cli_demo_override_) {
+            settings_.force_demo_input = parseBoolSetting(value);
+        }
+    }
+}
+
+bool App::savePersistedSettings() {
+    if (settings_file_path_.empty()) {
+        return false;
+    }
+
+    std::ofstream output(settings_file_path_, std::ios::trunc);
+    if (!output.is_open()) {
+        return false;
+    }
+
+    output << "# ProjectMorse runtime settings\n";
+    output << "input_device=" << selected_input_name_ << "\n";
+    output << "prefer_demo=" << (settings_.force_demo_input ? 1 : 0) << "\n";
+    return output.good();
+}
+
+void App::refreshInputDevices() {
+    input_devices_ = audio::AudioCapture::listInputDevices();
+}
+
+void App::cycleSelectedInput(int delta) {
+    if (delta == 0) {
+        return;
+    }
+
+    std::vector<std::string> options;
+    options.reserve(input_devices_.size() + 1);
+    options.emplace_back("");
+    options.insert(options.end(), input_devices_.begin(), input_devices_.end());
+
+    int current = 0;
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (options[i] == selected_input_name_) {
+            current = static_cast<int>(i);
+            break;
+        }
+    }
+
+    const int count = static_cast<int>(options.size());
+    int next = (current + (delta % count) + count) % count;
+    selected_input_name_ = options[static_cast<size_t>(next)];
+    settings_.input_device = selected_input_name_;
+    settings_.input_device_index = selected_input_name_.empty() ? -1 : (next - 1);
+
+    setSettingsStatus("SELECTED: " + selectedInputLabel());
+}
+
+bool App::applySelectedInput() {
+    stopDemoThread();
+    audio_capture_.stop();
+
+    if (initAudioInput()) {
+        using_demo_input_ = false;
+        settings_.force_demo_input = false;
+        setSettingsStatus("LIVE INPUT: " + selectedInputLabel());
+        return true;
+    }
+
+    using_demo_input_ = true;
+    settings_.force_demo_input = true;
+    active_input_label_ = "DEMO";
+    startDemoThread();
+    setSettingsStatus("FALLBACK TO DEMO");
+    return false;
+}
+
+std::string App::selectedInputLabel() const {
+    return selected_input_name_.empty() ? "DEFAULT" : selected_input_name_;
+}
+
+void App::setSettingsStatus(std::string text, uint32_t ttl_ms) {
+    settings_status_ = std::move(text);
+    settings_status_until_ms_ = SDL_GetTicks() + ttl_ms;
+}
+
+void App::handleKeyDown(SDL_Keycode key) {
+    switch (key) {
+        case SDLK_LEFT:
+            refreshInputDevices();
+            cycleSelectedInput(-1);
+            break;
+        case SDLK_RIGHT:
+            refreshInputDevices();
+            cycleSelectedInput(1);
+            break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:
+            applySelectedInput();
+            break;
+        case SDLK_d:
+            if (using_demo_input_) {
+                settings_.force_demo_input = false;
+                applySelectedInput();
+            } else {
+                audio_capture_.stop();
+                using_demo_input_ = true;
+                settings_.force_demo_input = true;
+                active_input_label_ = "DEMO";
+                startDemoThread();
+                setSettingsStatus("MODE: DEMO");
+            }
+            break;
+        case SDLK_r:
+            refreshInputDevices();
+            setSettingsStatus("DEVICE LIST REFRESHED");
+            break;
+        case SDLK_s:
+            if (savePersistedSettings()) {
+                setSettingsStatus("SETTINGS SAVED");
+            } else {
+                setSettingsStatus("SAVE FAILED");
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 App::UiLayout App::computeLayout() const {
     int rw = cfg_.window_width;
     int rh = cfg_.window_height;
@@ -642,13 +838,24 @@ void App::renderTrackPanel() {
         return a.display.updated_ms > b.display.updated_ms;
     });
 
-    const int max_rows = std::max(1, (panel.h - 56) / 34);
+    const int settings_h = std::max(72, std::min(kSettingsPanelHeight, panel.h / 3));
+    SDL_Rect settings_panel{
+        panel.x + kSettingsPanelPad,
+        panel.y + panel.h - settings_h - kSettingsPanelPad,
+        std::max(40, panel.w - (2 * kSettingsPanelPad)),
+        settings_h
+    };
+
+    const int rows_top = panel.y + 34;
+    const int rows_bottom = settings_panel.y - 8;
+    const int available_h = std::max(0, rows_bottom - rows_top);
+    const int max_rows = std::max(0, available_h / 34);
     const int max_chars = std::max(8, (panel.w - 20) / 6);
 
-    int y = panel.y + 34;
+    int y = rows_top;
     int shown = 0;
     for (const auto& row : rows) {
-        if (shown >= max_rows || y > (panel.y + panel.h - 26)) {
+        if (shown >= max_rows || y > rows_bottom) {
             break;
         }
 
@@ -675,10 +882,77 @@ void App::renderTrackPanel() {
         shown++;
     }
 
-    if (shown == 0) {
+    if (shown == 0 && max_rows > 0) {
         font_.drawText(renderer_, panel.x + 10, panel.y + 40,
                        "NO DECODED TEXT YET", SDL_Color{130, 140, 160, 255}, 1);
     }
+
+    renderSettingsPanel(settings_panel);
+}
+
+void App::renderSettingsPanel(const SDL_Rect& panel) {
+    SDL_SetRenderDrawColor(renderer_, 18, 24, 36, 255);
+    SDL_RenderFillRect(renderer_, &panel);
+
+    SDL_SetRenderDrawColor(renderer_, 72, 90, 120, 255);
+    SDL_RenderDrawRect(renderer_, &panel);
+
+    const int max_chars = std::max(6, (panel.w - 16) / 6);
+    const auto fit = [max_chars](std::string text) {
+        if (static_cast<int>(text.size()) <= max_chars) {
+            return text;
+        }
+        if (max_chars <= 3) {
+            return text.substr(0, static_cast<size_t>(max_chars));
+        }
+        return text.substr(0, static_cast<size_t>(max_chars - 3)) + "...";
+    };
+
+    int y = panel.y + 6;
+    font_.drawText(renderer_, panel.x + 8, y, "SETTINGS", SDL_Color{255, 213, 150, 255}, 1);
+    y += 12;
+
+    font_.drawText(renderer_,
+                   panel.x + 8,
+                   y,
+                   fit("DEVICE: " + selectedInputLabel()),
+                   SDL_Color{172, 216, 255, 255},
+                   1);
+    y += 12;
+
+    const std::string mode = using_demo_input_ ? "MODE: DEMO" : "MODE: LIVE";
+    font_.drawText(renderer_, panel.x + 8, y, mode, SDL_Color{215, 225, 235, 255}, 1);
+    y += 12;
+
+    font_.drawText(renderer_,
+                   panel.x + 8,
+                   y,
+                   fit("LEFT/RIGHT PICK  ENTER APPLY"),
+                   SDL_Color{130, 170, 210, 255},
+                   1);
+    y += 12;
+
+    font_.drawText(renderer_,
+                   panel.x + 8,
+                   y,
+                   fit("D DEMO  S SAVE  R REFRESH"),
+                   SDL_Color{130, 170, 210, 255},
+                   1);
+    y += 12;
+
+    const uint32_t now_ms = SDL_GetTicks();
+    std::string status;
+    if (!settings_status_.empty() && now_ms <= settings_status_until_ms_) {
+        status = "STATUS: " + settings_status_;
+    } else {
+        std::string file_name = settings_file_path_;
+        const auto slash = file_name.find_last_of("/\\");
+        if (slash != std::string::npos) {
+            file_name = file_name.substr(slash + 1);
+        }
+        status = "CFG: " + file_name;
+    }
+    font_.drawText(renderer_, panel.x + 8, y, fit(status), SDL_Color{115, 135, 160, 255}, 1);
 }
 
 }  // namespace projectmorse::core
