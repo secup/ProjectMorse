@@ -44,11 +44,11 @@ In-app settings window:
 - Click `OPEN SETTINGS` in the bottom bar (or press `F1`) to open/close the settings window.
 - Mouse controls inside settings are fully clickable: device `<`/`>`, `APPLY`, mode toggle, gain `-`/`+`, `REFRESH`, `SAVE`, and `CLOSE`.
 - Press `F1` to open/close a dedicated settings window.
-- `Left/Right` cycles available input devices.
+- `Left/Right` cycles available input devices from the currently loaded list.
 - `Enter` applies the selected device immediately.
 - `[` / `]` (or `-` / `=`) adjusts waterfall display gain.
 - `D` toggles demo mode on/off.
-- `R` refreshes the device list.
+- `R` refreshes the device list on demand.
 - `S` saves settings.
 
 Settings are persisted to SDL's pref path (`settings.ini`) and reloaded on next launch.

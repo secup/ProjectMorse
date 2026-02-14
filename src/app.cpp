@@ -675,6 +675,11 @@ void App::cycleSelectedInput(int delta) {
 }
 
 bool App::applySelectedInput() {
+    if (!using_demo_input_ && active_input_label_ == selectedInputLabel()) {
+        setSettingsStatus("INPUT ALREADY ACTIVE");
+        return true;
+    }
+
     stopDemoThread();
     audio_capture_.stop();
 
@@ -801,12 +806,10 @@ bool App::handleSettingsWindowClick(int x, int y) {
         return true;
     }
     if (pointInRect(x, y, ui.device_prev_button)) {
-        refreshInputDevices();
         cycleSelectedInput(-1);
         return true;
     }
     if (pointInRect(x, y, ui.device_next_button)) {
-        refreshInputDevices();
         cycleSelectedInput(1);
         return true;
     }
@@ -855,6 +858,7 @@ void App::handleMouseDown(int x, int y, uint8_t button) {
 
     if (pointInRect(x, y, hotkey_settings_button_)) {
         settings_window_open_ = true;
+        refreshInputDevices();
         setSettingsStatus("SETTINGS OPEN");
     }
 }
@@ -862,6 +866,9 @@ void App::handleMouseDown(int x, int y, uint8_t button) {
 void App::handleKeyDown(SDL_Keycode key) {
     if (key == SDLK_F1) {
         settings_window_open_ = !settings_window_open_;
+        if (settings_window_open_) {
+            refreshInputDevices();
+        }
         setSettingsStatus(settings_window_open_ ? "SETTINGS OPEN" : "SETTINGS CLOSED");
         return;
     }
@@ -872,11 +879,9 @@ void App::handleKeyDown(SDL_Keycode key) {
 
     switch (key) {
         case SDLK_LEFT:
-            refreshInputDevices();
             cycleSelectedInput(-1);
             break;
         case SDLK_RIGHT:
-            refreshInputDevices();
             cycleSelectedInput(1);
             break;
         case SDLK_RETURN:
