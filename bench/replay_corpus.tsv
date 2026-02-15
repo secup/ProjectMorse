@@ -1,0 +1,3 @@
+# file	seconds	expected_tokens	expected_callsigns	expected_text
+somecw.f32	45	TST,CQ	K9UIY,K9AIY	TST K9UIY K9AIY
+somecw2.f32	45	CQ,DE	K3KO,KD3KO	CQ CQ DE 3KO K3K KD3KO

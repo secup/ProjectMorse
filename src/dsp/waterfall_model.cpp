@@ -68,25 +68,31 @@ uint8_t WaterfallModel::toIntensity(float db) const {
 
 void WaterfallModel::colorMap(uint8_t v, uint8_t& r, uint8_t& g, uint8_t& b) {
     const float x = static_cast<float>(v) / 255.0f;
-    if (x < 0.25f) {
+    if (x < 0.20f) {
+        const float t = x / 0.20f;
         r = 0;
-        g = static_cast<uint8_t>(x * 4.0f * 120.0f);
-        b = static_cast<uint8_t>(80.0f + x * 4.0f * 175.0f);
-    } else if (x < 0.5f) {
-        const float t = (x - 0.25f) * 4.0f;
-        r = static_cast<uint8_t>(t * 80.0f);
-        g = static_cast<uint8_t>(120.0f + t * 100.0f);
-        b = static_cast<uint8_t>(255.0f - t * 140.0f);
-    } else if (x < 0.75f) {
-        const float t = (x - 0.5f) * 4.0f;
-        r = static_cast<uint8_t>(80.0f + t * 140.0f);
-        g = static_cast<uint8_t>(220.0f - t * 110.0f);
-        b = static_cast<uint8_t>(115.0f - t * 90.0f);
+        g = static_cast<uint8_t>(t * 64.0f);
+        b = static_cast<uint8_t>(38.0f + t * 150.0f);
+    } else if (x < 0.45f) {
+        const float t = (x - 0.20f) / 0.25f;
+        r = static_cast<uint8_t>(t * 26.0f);
+        g = static_cast<uint8_t>(64.0f + t * 162.0f);
+        b = static_cast<uint8_t>(188.0f + t * 52.0f);
+    } else if (x < 0.65f) {
+        const float t = (x - 0.45f) / 0.20f;
+        r = static_cast<uint8_t>(26.0f + t * 38.0f);
+        g = static_cast<uint8_t>(226.0f + t * 22.0f);
+        b = static_cast<uint8_t>(240.0f - t * 156.0f);
+    } else if (x < 0.82f) {
+        const float t = (x - 0.65f) / 0.17f;
+        r = static_cast<uint8_t>(64.0f + t * 176.0f);
+        g = static_cast<uint8_t>(248.0f - t * 36.0f);
+        b = static_cast<uint8_t>(84.0f - t * 72.0f);
     } else {
-        const float t = (x - 0.75f) * 4.0f;
-        r = 220;
-        g = static_cast<uint8_t>(110.0f - t * 80.0f);
-        b = static_cast<uint8_t>(25.0f + t * 30.0f);
+        const float t = (x - 0.82f) / 0.18f;
+        r = 240;
+        g = static_cast<uint8_t>(212.0f - t * 152.0f);
+        b = static_cast<uint8_t>(12.0f + t * 32.0f);
     }
 }
 

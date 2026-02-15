@@ -21,6 +21,24 @@ cmake --build build -j
 ./build/projectmorse
 ```
 
+## Replay Benchmark Harness
+Run reproducible replay scoring against a corpus manifest:
+
+```bash
+chmod +x tools/score_replays.sh
+tools/score_replays.sh bench/replay_corpus.tsv
+```
+
+Output columns include:
+- `TRACKS`: spawned tracks (`TRACK_NEW`)
+- `DECODES`: emitted decode updates
+- `TOKENS`: expected keyword hit ratio from manifest
+- `CALLSIGNS`: expected callsign hit ratio
+- `CHAR`: character recovery ratio (subsequence-based) against `expected_text`
+
+Manifest format (`tab` separated):
+`file    seconds    expected_tokens    expected_callsigns    expected_text`
+
 ## Audio Input Settings
 Choose capture input at startup without editing code:
 

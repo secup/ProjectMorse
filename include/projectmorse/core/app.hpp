@@ -69,6 +69,15 @@ private:
     struct Peak {
         float freq_hz = 0.0f;
         float snr_db = 0.0f;
+        float width_hz = 0.0f;
+    };
+
+    struct PendingSpawn {
+        float freq_hz = 0.0f;
+        float snr_db = 0.0f;
+        int hits = 0;
+        uint64_t last_frame = 0;
+        bool seen_this_frame = false;
     };
 
     struct DspTrack {
@@ -141,6 +150,7 @@ private:
                                                             float noise_floor_db,
                                                             uint64_t frame_index,
                                                             std::vector<DspTrack>& tracks,
+                                                            std::vector<PendingSpawn>& pending_spawns,
                                                             int& next_track_id);
 
     void drainDecodeUpdates();
@@ -200,6 +210,7 @@ private:
     bool settings_window_open_ = false;
     SDL_Rect hotkey_settings_button_{0, 0, 0, 0};
     SDL_Rect panel_clear_lock_button_{0, 0, 0, 0};
+    std::atomic<float> waterfall_gain_db_runtime_{0.0f};
     std::atomic<uint64_t> last_audio_callback_ms_{0};
     uint64_t live_switch_started_ms_ = 0;
     std::atomic<bool> waiting_for_live_callbacks_{false};
