@@ -69,8 +69,8 @@ constexpr float kWaterfallGainMaxDb = 80.0f;
 constexpr float kWaterfallGainStepDb = 2.0f;
 constexpr float kWaterfallDisplayNoiseBelowDb = 14.0f;
 constexpr float kWaterfallDisplaySpanDb = 50.0f;
-constexpr float kWaterfallTransientRiseAlpha = 0.42f;
-constexpr float kWaterfallTransientFallAlpha = 0.24f;
+constexpr float kWaterfallTransientRiseAlpha = 1.0f;
+constexpr float kWaterfallTransientFallAlpha = 1.0f;
 constexpr float kDetectorTransientRiseCapDb = 8.0f;
 constexpr float kDetectorTransientFallAlpha = 0.72f;
 constexpr uint64_t kLiveCallbackTimeoutMs = 3400;
@@ -490,6 +490,21 @@ App::App(Settings settings)
         waterfall_fft_index_map_[static_cast<size_t>(x)] =
             std::clamp(wf_local_bin, 0.0f, static_cast<float>(wf_local_max_bin));
     }
+
+    // Pre-compute 4-term Blackman-Harris window for the waterfall FFT.
+    // Sidelobes at -92 dB (vs Hann's -31.5 dB) so CW tones appear as
+    // thin lines instead of wide halos.
+    const size_t wfs = static_cast<size_t>(waterfall_fft_size_);
+    waterfall_bh_window_.resize(wfs);
+    for (size_t i = 0; i < wfs; ++i) {
+        const float x = static_cast<float>(i) / static_cast<float>(wfs - 1);
+        const float pi2 = 2.0f * static_cast<float>(M_PI);
+        waterfall_bh_window_[i] = 0.35875f
+            - 0.48829f * std::cos(pi2 * x)
+            + 0.14128f * std::cos(2.0f * pi2 * x)
+            - 0.01168f * std::cos(3.0f * pi2 * x);
+    }
+    waterfall_windowed_.resize(wfs, 0.0f);
 
     waterfall_model_ = std::make_unique<dsp::WaterfallModel>(waterfall_width_, cfg_.waterfall_height);
     applyWaterfallDisplayRange();
@@ -1076,10 +1091,7 @@ void App::dspLoop() {
     std::vector<float> detector_row_smoothed(static_cast<size_t>(waterfall_width_), -120.0f);
     std::vector<float> waterfall_spectrum_db;
     std::vector<float> display_raw_row(static_cast<size_t>(waterfall_width_), -120.0f);
-    std::vector<float> display_freq_smoothed_row(static_cast<size_t>(waterfall_width_), -120.0f);
-    std::vector<float> display_temporal_row(static_cast<size_t>(waterfall_width_), 0.0f);
     bool detector_row_ready = false;
-    bool display_temporal_ready = false;
 
     std::vector<DspTrack> tracks;
     tracks.reserve(static_cast<size_t>(cfg_.max_tracks));
@@ -1100,12 +1112,9 @@ void App::dspLoop() {
             frame_index = 0;
 
             detector_row_ready = false;
-            display_temporal_ready = false;
             std::fill(detector_row.begin(), detector_row.end(), -120.0f);
             std::fill(detector_row_smoothed.begin(), detector_row_smoothed.end(), -120.0f);
             std::fill(display_raw_row.begin(), display_raw_row.end(), -120.0f);
-            std::fill(display_freq_smoothed_row.begin(), display_freq_smoothed_row.end(), -120.0f);
-            std::fill(display_temporal_row.begin(), display_temporal_row.end(), -120.0f);
 
             audio_ring_.clear();
             decode_updates_.clear();
@@ -1167,9 +1176,11 @@ void App::dspLoop() {
             const float detector_noise_floor_db = estimateNoiseFloor(detector_row_smoothed);
             if (waterfall_model_) {
                 if (pending.size() >= static_cast<size_t>(waterfall_fft_size_)) {
-                    const float* waterfall_window =
-                        pending.data() + (pending.size() - static_cast<size_t>(waterfall_fft_size_));
-                    waterfall_fft_engine_.computeMagnitudeDb(waterfall_window, waterfall_spectrum_db);
+                    const size_t wfs = static_cast<size_t>(waterfall_fft_size_);
+                    for (size_t i = 0; i < wfs; ++i) {
+                        waterfall_windowed_[i] = pending[i] * waterfall_bh_window_[i];
+                    }
+                    waterfall_fft_engine_.computeMagnitudeDbRaw(waterfall_windowed_.data(), waterfall_spectrum_db);
 
                     const int wf_local_max_bin = std::max(1, waterfall_fft_end_bin_ - waterfall_fft_start_bin_);
                     for (size_t i = 0; i < display_raw_row.size(); ++i) {
@@ -1188,36 +1199,12 @@ void App::dspLoop() {
                     display_raw_row = band_row;
                 }
 
-                if (display_raw_row.size() >= 3) {
-                    display_freq_smoothed_row[0] = display_raw_row[0];
-                    for (size_t i = 1; i + 1 < display_raw_row.size(); ++i) {
-                        display_freq_smoothed_row[i] = (0.08f * display_raw_row[i - 1]) +
-                                                       (0.84f * display_raw_row[i]) +
-                                                       (0.08f * display_raw_row[i + 1]);
-                    }
-                    display_freq_smoothed_row[display_raw_row.size() - 1] = display_raw_row[display_raw_row.size() - 1];
-                } else {
-                    display_freq_smoothed_row = display_raw_row;
-                }
-
-                if (!display_temporal_ready) {
-                    display_temporal_row = display_freq_smoothed_row;
-                    display_temporal_ready = true;
-                } else {
-                    for (size_t i = 0; i < display_freq_smoothed_row.size(); ++i) {
-                        const float prev = display_temporal_row[i];
-                        const float current = display_freq_smoothed_row[i];
-                        const float alpha = (current >= prev) ? kWaterfallTransientRiseAlpha : kWaterfallTransientFallAlpha;
-                        display_temporal_row[i] = prev + (alpha * (current - prev));
-                    }
-                }
-
-                const float display_noise_floor_db = estimateNoiseFloor(display_temporal_row);
+                const float display_noise_floor_db = estimateNoiseFloor(display_raw_row);
                 const float display_gain_db = waterfall_gain_db_runtime_.load();
                 const float display_min_db = display_noise_floor_db - kWaterfallDisplayNoiseBelowDb + display_gain_db;
                 const float display_max_db = display_min_db + kWaterfallDisplaySpanDb;
                 waterfall_model_->setRange(display_min_db, display_max_db);
-                waterfall_model_->pushRow(display_temporal_row);
+                waterfall_model_->pushRow(display_raw_row);
             }
             const auto peaks = detectPeaks(detector_row_smoothed, detector_noise_floor_db);
             auto observations = updateTrackers(peaks,

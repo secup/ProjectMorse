@@ -13,6 +13,8 @@ public:
     size_t size() const { return fft_size_; }
 
     void computeMagnitudeDb(const float* time_domain, std::vector<float>& out_db);
+    // Like computeMagnitudeDb but input is already windowed/zero-padded.
+    void computeMagnitudeDbRaw(const float* windowed, std::vector<float>& out_db);
 
 private:
     size_t fft_size_;

@@ -72,4 +72,46 @@ void FftEngine::computeMagnitudeDb(const float* time_domain, std::vector<float>&
     }
 }
 
+void FftEngine::computeMagnitudeDbRaw(const float* windowed, std::vector<float>& out_db) {
+    for (size_t i = 0; i < fft_size_; ++i) {
+        buffer_[i] = std::complex<float>(windowed[i], 0.0f);
+    }
+
+    for (size_t i = 1, j = 0; i < fft_size_; ++i) {
+        size_t bit = fft_size_ >> 1;
+        while ((j & bit) != 0) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j) {
+            std::swap(buffer_[i], buffer_[j]);
+        }
+    }
+
+    for (size_t len = 2; len <= fft_size_; len <<= 1) {
+        const float angle = -2.0f * kPi / static_cast<float>(len);
+        const std::complex<float> wlen(std::cos(angle), std::sin(angle));
+        for (size_t i = 0; i < fft_size_; i += len) {
+            std::complex<float> w(1.0f, 0.0f);
+            for (size_t j = 0; j < len / 2; ++j) {
+                const std::complex<float> u = buffer_[i + j];
+                const std::complex<float> v = buffer_[i + j + (len / 2)] * w;
+                buffer_[i + j] = u + v;
+                buffer_[i + j + (len / 2)] = u - v;
+                w *= wlen;
+            }
+        }
+    }
+
+    const size_t bins = (fft_size_ / 2) + 1;
+    out_db.resize(bins);
+
+    const float scale = 1.0f / static_cast<float>(fft_size_);
+    for (size_t i = 0; i < bins; ++i) {
+        const float mag = std::abs(buffer_[i]) * scale;
+        out_db[i] = 20.0f * std::log10(std::max(mag, 1.0e-9f));
+    }
+}
+
 }  // namespace projectmorse::dsp

@@ -200,6 +200,8 @@ private:
     int waterfall_fft_end_bin_ = 0;
     int waterfall_width_ = 0;
     std::vector<float> waterfall_fft_index_map_;
+    std::vector<float> waterfall_bh_window_;  // Blackman-Harris window
+    std::vector<float> waterfall_windowed_;   // pre-windowed buffer for raw FFT
 
     std::vector<uint8_t> waterfall_rgb_;
     UiLayout ui_layout_;
