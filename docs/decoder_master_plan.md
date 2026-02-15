@@ -26,12 +26,9 @@ Build a top-tier real-time CW decoder that maximizes usable copy in noisy HF con
 - [ ] Add strict golden scorer (`pass/fail`) with deterministic corpus + expected text sidecar.
 - [ ] Add noise-only false-positive benchmark target and CI-friendly script output.
 
-### Phase 1 - Decoder Engine Split (in progress)
-- [x] Split current decoder into pluggable backends:
-  - `legacy_beam_v1`
-  - `bayes_seq_v1` (scaffold currently aliases legacy behavior)
-- [x] Add runtime switch (CLI + settings persistence).
-- [x] Keep output schema stable across backends (`text`, `wpm`, `confidence`).
+### Phase 1 - Decoder Engine Transition (completed)
+- [x] Introduce `bayes_seq_v1` backend path and validate output schema compatibility (`text`, `wpm`, `confidence`).
+- [x] Remove legacy backend path after bayes quality surpassed baseline.
 
 ### Phase 2 - Bayesian Sequence Decoder (planned)
 - [ ] Implement duration-aware state model (HSMM/HMM):
@@ -59,8 +56,8 @@ Build a top-tier real-time CW decoder that maximizes usable copy in noisy HF con
 
 ## Immediate Work Queue
 1. Add strict golden harness and make it the release gate for synthetic regression.
-2. [x] Introduce backend routing and keep existing logic as `legacy_beam_v1` (bayes scaffold wired).
-3. Start `bayes_seq_v1` with minimal key-up/key-down posterior model before full symbol model.
+2. [x] Start `bayes_seq_v1` with minimal key-up/key-down posterior model before full symbol model.
+3. Tune start-of-track timing/model behavior to reduce preamble symbol corruption.
 
 ## Logging/Trace Requirements
 - Keep structured decoder logs:

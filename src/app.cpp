@@ -177,29 +177,6 @@ std::string inputNameLabel(const std::string& value) {
     return value.empty() ? "DEFAULT" : value;
 }
 
-std::string normalizeDecoderBackendName(std::string value) {
-    value = trim(std::move(value));
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-
-    if (value == "legacy" || value == "legacy_beam_v1") {
-        return "legacy_beam_v1";
-    }
-    if (value == "bayes" || value == "bayes_seq_v1") {
-        return "bayes_seq_v1";
-    }
-    return {};
-}
-
-decoder::DecoderBackendKind decoderBackendKindFromName(const std::string& value) {
-    const std::string normalized = normalizeDecoderBackendName(value);
-    if (normalized == "bayes_seq_v1") {
-        return decoder::DecoderBackendKind::BayesSeqV1;
-    }
-    return decoder::DecoderBackendKind::LegacyBeamV1;
-}
-
 struct LikelyCwScore {
     float score = 0.0f;
     int matched_patterns = 0;
@@ -488,10 +465,7 @@ App::App(Settings settings)
       waterfall_fft_engine_(static_cast<size_t>(waterfall_fft_size_)) {
     cli_input_override_ = !settings_.input_device.empty() || settings_.input_device_index >= 0;
     cli_demo_override_ = settings_.force_demo_input;
-    cli_decoder_backend_override_ = !settings_.decoder_backend.empty();
     selected_input_name_ = settings_.input_device;
-    const std::string normalized_backend = normalizeDecoderBackendName(settings_.decoder_backend);
-    settings_.decoder_backend = normalized_backend.empty() ? "legacy_beam_v1" : normalized_backend;
 
     const float bin_hz = static_cast<float>(cfg_.sample_rate) / static_cast<float>(cfg_.fft_size);
     fft_start_bin_ = std::max(0, static_cast<int>(std::ceil(cfg_.passband_low_hz / bin_hz)));
@@ -922,22 +896,10 @@ void App::initDecoderPool() {
     }
     workers = std::clamp(workers, static_cast<size_t>(1), static_cast<size_t>(12));
 
-    const std::string normalized_backend = normalizeDecoderBackendName(settings_.decoder_backend);
-    if (!normalized_backend.empty()) {
-        settings_.decoder_backend = normalized_backend;
-    } else {
-        logInputEvent("Unknown decoder backend '%s'; falling back to legacy_beam_v1.",
-                      settings_.decoder_backend.c_str());
-        settings_.decoder_backend = "legacy_beam_v1";
-    }
-    const auto backend_kind = decoderBackendKindFromName(settings_.decoder_backend);
-
     decoder_pool_.start(workers, [this](const decoder::DecodeUpdate& update) {
         decode_updates_.push(update);
-    }, backend_kind);
-    logInputEvent("Decoder backend active: %s (workers=%zu).",
-                  decoder_pool_.backendName(),
-                  workers);
+    });
+    logInputEvent("Decoder backend active: bayes_seq_v1 (workers=%zu).", workers);
 }
 
 void App::shutdown() {
@@ -2136,11 +2098,6 @@ void App::loadPersistedSettings() {
                                                          kWaterfallGainMinDb,
                                                          kWaterfallGainMaxDb);
             }
-        } else if (key == "decoder_backend" && !cli_decoder_backend_override_) {
-            const std::string normalized = normalizeDecoderBackendName(value);
-            if (!normalized.empty()) {
-                settings_.decoder_backend = normalized;
-            }
         }
     }
 }
@@ -2159,7 +2116,6 @@ bool App::savePersistedSettings() {
     output << "input_device=" << selected_input_name_ << "\n";
     output << "prefer_demo=" << (settings_.force_demo_input ? 1 : 0) << "\n";
     output << "waterfall_gain_db=" << settings_.waterfall_gain_db << "\n";
-    output << "decoder_backend=" << settings_.decoder_backend << "\n";
     return output.good();
 }
 
@@ -2659,8 +2615,7 @@ void App::renderHeader() {
 
     std::string mode = using_demo_input_ ? "INPUT: DEMO" : ("INPUT: " + active_input_label_);
     mode += "   DROP:" + std::to_string(dropped);
-    const std::string backend_short = (settings_.decoder_backend == "bayes_seq_v1") ? "BAYES" : "LEGACY";
-    mode += "   DEC:" + backend_short;
+    mode += "   DEC:BAYES";
     if (channel_lock_enabled_.load()) {
         char lock_buf[40];
         std::snprintf(lock_buf, sizeof(lock_buf), "   LOCK:%0.0FHZ", channel_lock_hz_.load());
@@ -2669,7 +2624,7 @@ void App::renderHeader() {
     if (font_.measureTextWidth(mode, 1) > (rw - 36)) {
         mode = using_demo_input_ ? "DEMO   DROP:" : "LIVE   DROP:";
         mode += std::to_string(dropped);
-        mode += " D:" + std::string((settings_.decoder_backend == "bayes_seq_v1") ? "B" : "L");
+        mode += " D:B";
         if (channel_lock_enabled_.load()) {
             char lock_buf[24];
             std::snprintf(lock_buf, sizeof(lock_buf), " L:%0.0F", channel_lock_hz_.load());
@@ -3406,11 +3361,10 @@ void App::renderSettingsWindow() {
                    1);
     drawButton(ui.mode_toggle_button, using_demo_input_ ? "SWITCH LIVE" : "SWITCH DEMO", false);
 
-    const std::string decoder_line = "DECODER BACKEND: " + settings_.decoder_backend;
     font_.drawText(renderer_,
                    x,
                    ui.gain_down_button.y - 10,
-                   fit(decoder_line),
+                   "DECODER BACKEND: BAYES",
                    SDL_Color{132, 171, 214, 255},
                    1);
 

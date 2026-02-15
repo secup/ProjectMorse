@@ -16,11 +16,6 @@
 
 namespace projectmorse::decoder {
 
-enum class DecoderBackendKind {
-    LegacyBeamV1,
-    BayesSeqV1,
-};
-
 struct CarrierObservation {
     int track_id = 0;
     float freq_hz = 0.0f;
@@ -47,14 +42,10 @@ public:
     MorseDecoderPool(const MorseDecoderPool&) = delete;
     MorseDecoderPool& operator=(const MorseDecoderPool&) = delete;
 
-    void start(size_t worker_count,
-               UpdateCallback callback,
-               DecoderBackendKind backend_kind = DecoderBackendKind::LegacyBeamV1);
+    void start(size_t worker_count, UpdateCallback callback);
     void stop();
 
     void submit(const std::vector<CarrierObservation>& observations);
-    DecoderBackendKind backendKind() const { return backend_kind_; }
-    const char* backendName() const;
 
 private:
     struct CarrierState {
@@ -81,6 +72,7 @@ private:
         int matched_hist_count = 0;
         int matched_hist_pos = 0;
         int accepted_pulses = 0;
+        float bayes_p_on = 0.02f;
 
         uint64_t last_frame = 0;
         float last_freq_hz = 0.0f;
@@ -101,8 +93,6 @@ private:
 
     void workerLoop(size_t worker_index);
     void processObservation(size_t worker_index, const CarrierObservation& obs);
-    void processObservationLegacy(size_t worker_index, const CarrierObservation& obs);
-    void processObservationBayes(size_t worker_index, const CarrierObservation& obs);
     void maybeFinalizeGap(CarrierState& state, const CarrierObservation& obs, DecodeUpdate* out);
     void addSymbolFromPulse(CarrierState& state, float pulse_peak_snr_db);
     char decodeSymbol(const std::string& symbol) const;
@@ -112,7 +102,6 @@ private:
     std::vector<std::unique_ptr<Worker>> workers_;
     std::atomic<bool> running_{false};
     UpdateCallback callback_;
-    DecoderBackendKind backend_kind_{DecoderBackendKind::LegacyBeamV1};
 };
 
 }  // namespace projectmorse::decoder

@@ -45,6 +45,6 @@ echo "[capture] done. prefix: ${prefix}"
 echo "[capture] decode summary:"
 for i in $(seq 1 "$runs"); do
   log_file="${prefix}_run${i}.log"
-  last_decode="$(rg -o \"DECODE.*text='.*'\" "$log_file" | tail -n 1 || true)"
+  last_decode="$(rg -o "DECODE.*text='[^']*'" "$log_file" | tail -n 1 || true)"
   echo "  run ${i}: ${last_decode:-<no decode lines>}"
 done

@@ -13,14 +13,7 @@ constexpr int kMinPulseFrames = 3;
 constexpr float kSnrEmaAlpha = 0.18f;
 constexpr float kFramesPerSecond = 100.0f;  // 10 ms hop.
 
-constexpr float kAdaptiveSnrOnMinDb = 8.8f;
-constexpr float kAdaptiveSnrOnMaxDb = 28.0f;
-constexpr float kAdaptiveSnrOffMinDb = 7.2f;
-constexpr float kAdaptiveSnrOffMaxDb = 26.0f;
 constexpr float kAdaptiveMinSpreadDb = 4.0f;
-constexpr float kAdaptiveOnFraction = 0.36f;
-constexpr float kAdaptiveOffFraction = 0.22f;
-constexpr float kAdaptiveMinHysteresisDb = 0.8f;
 constexpr float kSnrFloorRiseAlpha = 0.025f;
 constexpr float kSnrPeakFallAlpha = 0.035f;
 constexpr int kKeyOnDebounceFrames = 2;
@@ -34,6 +27,14 @@ constexpr float kCharConfidenceMargin = 0.22f;
 constexpr float kCharFallbackScoreFloor = 0.30f;
 constexpr float kConfidenceEmaAlpha = 0.28f;
 constexpr float kConfidenceNoSignalDecay = 0.985f;
+constexpr float kBayesObsMid = 0.42f;
+constexpr float kBayesObsSlope = 7.5f;
+constexpr float kBayesEnterProb = 0.60f;
+constexpr float kBayesExitProb = 0.40f;
+constexpr float kBayesMinTransitionProb = 0.008f;
+constexpr float kBayesMaxTransitionProb = 0.22f;
+constexpr float kBayesNoSignalObsOn = 0.05f;
+constexpr float kScoreTieEpsilon = 1e-4f;
 
 const std::unordered_map<std::string, char>& morseMap() {
     static const std::unordered_map<std::string, char> kMap = {
@@ -60,16 +61,13 @@ MorseDecoderPool::~MorseDecoderPool() {
     stop();
 }
 
-void MorseDecoderPool::start(size_t worker_count,
-                             UpdateCallback callback,
-                             DecoderBackendKind backend_kind) {
+void MorseDecoderPool::start(size_t worker_count, UpdateCallback callback) {
     stop();
 
     if (worker_count == 0) {
         worker_count = 1;
     }
 
-    backend_kind_ = backend_kind;
     callback_ = std::move(callback);
     workers_.clear();
     workers_.resize(worker_count);
@@ -105,16 +103,6 @@ void MorseDecoderPool::stop() {
 
     workers_.clear();
     callback_ = {};
-}
-
-const char* MorseDecoderPool::backendName() const {
-    switch (backend_kind_) {
-        case DecoderBackendKind::LegacyBeamV1:
-            return "legacy_beam_v1";
-        case DecoderBackendKind::BayesSeqV1:
-            return "bayes_seq_v1";
-    }
-    return "legacy_beam_v1";
 }
 
 void MorseDecoderPool::submit(const std::vector<CarrierObservation>& observations) {
@@ -161,19 +149,6 @@ void MorseDecoderPool::workerLoop(size_t worker_index) {
 }
 
 void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObservation& obs) {
-    if (backend_kind_ == DecoderBackendKind::BayesSeqV1) {
-        processObservationBayes(worker_index, obs);
-        return;
-    }
-    processObservationLegacy(worker_index, obs);
-}
-
-void MorseDecoderPool::processObservationBayes(size_t worker_index, const CarrierObservation& obs) {
-    // Phase 1 scaffold: keep output contract stable while bayes backend is implemented.
-    processObservationLegacy(worker_index, obs);
-}
-
-void MorseDecoderPool::processObservationLegacy(size_t worker_index, const CarrierObservation& obs) {
     auto& state = workers_[worker_index]->states[obs.track_id];
 
     if (state.last_frame > 0 && obs.frame_index > state.last_frame + 1) {
@@ -251,25 +226,47 @@ void MorseDecoderPool::processObservationLegacy(size_t worker_index, const Carri
     }
     const float snr_for_keying = has_valid_snr ? state.matched_metric_db : -120.0f;
 
-    float snr_on = floor_db + (spread_db * kAdaptiveOnFraction);
-    float snr_off = floor_db + (spread_db * kAdaptiveOffFraction);
-
-    snr_on = std::clamp(snr_on, kAdaptiveSnrOnMinDb, kAdaptiveSnrOnMaxDb);
-    snr_off = std::clamp(snr_off, kAdaptiveSnrOffMinDb, kAdaptiveSnrOffMaxDb);
-    if (snr_off > (snr_on - kAdaptiveMinHysteresisDb)) {
-        snr_off = snr_on - kAdaptiveMinHysteresisDb;
+    const float residual_db = std::max(0.0f, snr_for_keying - floor_db);
+    const float residual_norm = std::clamp(residual_db / spread_db, 0.0f, 1.6f);
+    const float obs_x = (residual_norm - kBayesObsMid) * kBayesObsSlope;
+    float p_obs_on = 1.0f / (1.0f + std::exp(-obs_x));
+    if (!has_valid_snr) {
+        p_obs_on = kBayesNoSignalObsOn;
     }
+    p_obs_on = std::clamp(p_obs_on, 0.001f, 0.999f);
+
+    const float dot = std::max(2.0f, state.dot_frames);
+    const float p_on_to_off = std::clamp(1.0f / (3.0f * dot),
+                                         kBayesMinTransitionProb,
+                                         kBayesMaxTransitionProb);
+    const float p_off_to_on = std::clamp(1.0f / (3.8f * dot),
+                                         kBayesMinTransitionProb,
+                                         kBayesMaxTransitionProb);
+
+    const float prev_on = std::clamp(state.bayes_p_on, 0.001f, 0.999f);
+    const float pred_on = std::clamp((prev_on * (1.0f - p_on_to_off)) +
+                                         ((1.0f - prev_on) * p_off_to_on),
+                                     0.001f,
+                                     0.999f);
+    const float likelihood_on = p_obs_on;
+    const float likelihood_off = 1.0f - p_obs_on;
+    const float post_num = pred_on * likelihood_on;
+    const float post_den = post_num + ((1.0f - pred_on) * likelihood_off);
+    const float post_on = (post_den > 1e-9f) ? (post_num / post_den) : pred_on;
+    state.bayes_p_on = std::clamp(post_on, 0.001f, 0.999f);
+
+    const bool wants_key_down = state.key_down
+                                    ? (state.bayes_p_on >= kBayesExitProb)
+                                    : (state.bayes_p_on >= kBayesEnterProb);
 
     DecodeUpdate pending_update;
     bool emit = false;
-
-    const bool wants_key_down = state.key_down ? (snr_for_keying >= snr_off) : (snr_for_keying >= snr_on);
-
     if (state.key_down) {
         if (wants_key_down) {
             state.key_off_streak = 0;
             state.key_on_streak = 0;
             state.on_frames++;
+            state.off_frames = 0;
             state.pulse_peak_snr_db = std::max(state.pulse_peak_snr_db, snr_for_keying);
         } else {
             state.key_off_streak++;
@@ -284,7 +281,7 @@ void MorseDecoderPool::processObservationLegacy(size_t worker_index, const Carri
                 state.key_off_streak = 0;
                 state.key_on_streak = 0;
             } else {
-                // Hold current key-down state through short dropouts.
+                // Hold key-down state across short posterior dips.
                 state.on_frames++;
             }
         }
@@ -306,7 +303,6 @@ void MorseDecoderPool::processObservationLegacy(size_t worker_index, const Carri
                 state.word_committed_this_gap = false;
                 state.key_on_streak = 0;
             } else {
-                // Keep building the OFF gap until key-down is confirmed.
                 state.off_frames++;
             }
         } else {
@@ -349,6 +345,7 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
 
     if (!state.beam.empty() && !state.char_committed_this_gap && state.off_frames >= char_gap) {
         char best_char = '?';
+        std::string best_symbol;
         float best_score = -1e9f;
         float second_score = -1e9f;
 
@@ -360,10 +357,15 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
             if (ch == '?') {
                 continue;
             }
-            if (hyp.score > best_score) {
+            const bool better_score = hyp.score > (best_score + kScoreTieEpsilon);
+            const bool tie_break =
+                std::fabs(hyp.score - best_score) <= kScoreTieEpsilon &&
+                (best_symbol.empty() || hyp.symbol < best_symbol);
+            if (better_score || tie_break) {
                 second_score = best_score;
                 best_score = hyp.score;
                 best_char = ch;
+                best_symbol = hyp.symbol;
             } else if (hyp.score > second_score) {
                 second_score = hyp.score;
             }
@@ -449,6 +451,16 @@ void MorseDecoderPool::addSymbolFromPulse(CarrierState& state, float pulse_peak_
     dot_score += snr_bonus;
     dah_score += snr_bonus;
 
+    // Early in a track we are more likely to see short keying elements first; bias
+    // slightly toward dot decisions until timing estimates settle.
+    if (state.accepted_pulses < 8) {
+        const float early = 1.0f - (static_cast<float>(state.accepted_pulses) / 8.0f);
+        dot_score += 0.28f * early;
+        if (pulse < (dot * 1.9f)) {
+            dah_score *= (0.40f + (0.40f * (1.0f - early)));
+        }
+    }
+
     if (state.beam.empty()) {
         state.beam.push_back(CarrierState::SymbolHypothesis{{}, 0.0f});
     }
@@ -483,7 +495,13 @@ void MorseDecoderPool::addSymbolFromPulse(CarrierState& state, float pulse_peak_
     }
 
     std::sort(expanded.begin(), expanded.end(), [](const auto& a, const auto& b) {
-        return a.score > b.score;
+        if (std::fabs(a.score - b.score) > kScoreTieEpsilon) {
+            return a.score > b.score;
+        }
+        if (a.symbol.size() != b.symbol.size()) {
+            return a.symbol.size() < b.symbol.size();
+        }
+        return a.symbol < b.symbol;
     });
 
     std::vector<CarrierState::SymbolHypothesis> unique;

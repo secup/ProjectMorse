@@ -78,9 +78,6 @@ Choose capture input at startup without editing code:
 # Force synthetic demo source (no live audio capture)
 ./build/projectmorse --demo
 
-# Select decoder backend
-./build/projectmorse --decoder-backend legacy_beam_v1
-./build/projectmorse --decoder-backend bayes_seq_v1
 ```
 
 Use `./build/projectmorse --help` to view all options.

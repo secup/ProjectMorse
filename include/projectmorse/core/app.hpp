@@ -30,7 +30,6 @@ public:
         std::string replay_input_path;
         bool replay_loop = false;
         float waterfall_gain_db = 0.0f;
-        std::string decoder_backend;
         bool record_input_samples = false;
         std::string record_output_path;
     };
@@ -230,7 +229,6 @@ private:
     std::string capture_clock_prime_output_label_;
     bool cli_input_override_ = false;
     bool cli_demo_override_ = false;
-    bool cli_decoder_backend_override_ = false;
     std::atomic<bool> channel_lock_enabled_{false};
     std::atomic<float> channel_lock_hz_{0.0f};
     std::atomic<int> channel_lock_track_id_{0};

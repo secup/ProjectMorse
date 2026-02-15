@@ -5,5 +5,6 @@
 *.suo
 *.swp
 *.log
+logs/
 projectmorse_settings.ini
 *.f32
