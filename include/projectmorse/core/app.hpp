@@ -205,6 +205,8 @@ private:
 
     std::vector<uint8_t> waterfall_rgb_;
     UiLayout ui_layout_;
+    int tracks_scroll_offset_ = 0;
+    SDL_Rect tracks_viewport_{0, 0, 0, 0};
 
     audio::AudioCapture audio_capture_;
     bool using_demo_input_ = false;

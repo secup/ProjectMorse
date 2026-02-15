@@ -695,6 +695,15 @@ int App::run() {
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
                 handleMouseDown(ev.button.x, ev.button.y, ev.button.button);
+            } else if (ev.type == SDL_MOUSEWHEEL && !settings_window_open_) {
+                int mx, my;
+                SDL_GetMouseState(&mx, &my);
+                if (pointInRect(mx, my, tracks_viewport_)) {
+                    int delta = ev.wheel.y;
+                    if (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) delta = -delta;
+                    tracks_scroll_offset_ -= delta * 32;
+                    tracks_scroll_offset_ = std::max(0, tracks_scroll_offset_);
+                }
             }
         }
 
@@ -1128,6 +1137,7 @@ void App::dspLoop() {
             dsp_peak_count_.store(0);
             dsp_track_count_.store(0);
             dsp_observation_count_.store(0);
+            tracks_scroll_offset_ = 0;
         }
 
         const size_t popped = audio_ring_.pop(input_chunk.data(), input_chunk.size());
@@ -3039,7 +3049,7 @@ void App::renderTrackPanel() {
     const int content_top = panel.y + (lock_enabled ? 46 : 34);
     const int content_bottom = panel.y + panel.h - 12;
     const int content_h = std::max(0, content_bottom - content_top);
-    int likely_h = std::clamp(content_h / 3, 72, 136);
+    int likely_h = std::clamp(content_h / 4, 56, 100);
     if (content_h < 210) {
         likely_h = std::max(56, content_h / 2);
     }
@@ -3167,18 +3177,30 @@ void App::renderTrackPanel() {
 
     const int tracks_top = likely_bottom + 8;
     font_.drawText(renderer_, panel.x + 10, tracks_top, "ALL ACTIVE TRACKS", SDL_Color{255, 223, 140, 255}, 1);
-    y = tracks_top + 14;
     const int track_row_h = 32;
-    const int max_rows = std::max(1, (content_bottom - y) / track_row_h);
+
+    tracks_viewport_ = {panel.x, tracks_top + 14, panel.w, content_bottom - (tracks_top + 14)};
+    SDL_RenderSetClipRect(renderer_, &tracks_viewport_);
+
+    y = tracks_top + 14 - tracks_scroll_offset_;
 
     int shown = 0;
     for (const auto& row : rows) {
-        if (shown >= max_rows || y > content_bottom) {
-            break;
+        const int row_bottom = y + track_row_h;
+        if (row_bottom < tracks_viewport_.y) {
+            y += track_row_h;
+            shown++;
+            continue;
+        }
+        if (y > tracks_viewport_.y + tracks_viewport_.h) {
+            y += track_row_h;
+            shown++;
+            continue;
         }
 
         const SDL_Rect row_rect{panel.x + 8, y - 1, panel.w - 16, track_row_h - 1};
-        const bool row_hovered = mouse_inside_panel && pointInRect(mouse_x, mouse_y, row_rect);
+        const bool row_hovered = mouse_inside_panel && pointInRect(mouse_x, mouse_y, row_rect)
+                                 && pointInRect(mouse_x, mouse_y, tracks_viewport_);
         if (row_hovered) {
             hovered_track_id = row.id;
             hovered_full_text = row.display.full_text.empty() ? &row.display.text : &row.display.full_text;
@@ -3221,6 +3243,12 @@ void App::renderTrackPanel() {
         y += 18;
         shown++;
     }
+
+    SDL_RenderSetClipRect(renderer_, nullptr);
+
+    const int total_tracks_height = static_cast<int>(rows.size()) * track_row_h;
+    const int visible_height = tracks_viewport_.h;
+    tracks_scroll_offset_ = std::clamp(tracks_scroll_offset_, 0, std::max(0, total_tracks_height - visible_height));
 
     if (hovered_full_text && !hovered_full_text->empty()) {
         constexpr int kTipPad = 6;
