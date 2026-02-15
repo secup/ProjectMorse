@@ -1232,7 +1232,7 @@ void App::dspLoop() {
             if (!observations.empty() &&
                 pending.size() >= hop &&
                 cfg_.sample_rate > 0) {
-                const float* hop_samples = pending.data() + (pending.size() - hop);
+                const float* hop_samples = pending.data() + (static_cast<size_t>(cfg_.fft_size) - hop);
                 const float sample_rate_f = static_cast<float>(cfg_.sample_rate);
                 const float two_pi = 2.0f * static_cast<float>(M_PI);
                 const auto toneEnvelope = [&](float freq_hz) -> float {
