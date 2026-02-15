@@ -30,6 +30,7 @@ public:
         std::string replay_input_path;
         bool replay_loop = false;
         float waterfall_gain_db = 0.0f;
+        std::string decoder_backend;
         bool record_input_samples = false;
         std::string record_output_path;
     };
@@ -49,6 +50,7 @@ private:
         float freq_hz = 0.0f;
         float snr_db = 0.0f;
         float wpm = 0.0f;
+        float confidence = 0.0f;
         uint32_t updated_ms = 0;
         std::string text;
         std::string full_text;
@@ -193,7 +195,11 @@ private:
 
     int fft_start_bin_ = 0;
     int fft_end_bin_ = 0;
+    int waterfall_fft_size_ = 2048;
+    int waterfall_fft_start_bin_ = 0;
+    int waterfall_fft_end_bin_ = 0;
     int waterfall_width_ = 0;
+    std::vector<float> waterfall_fft_index_map_;
 
     std::vector<uint8_t> waterfall_rgb_;
     UiLayout ui_layout_;
@@ -224,6 +230,7 @@ private:
     std::string capture_clock_prime_output_label_;
     bool cli_input_override_ = false;
     bool cli_demo_override_ = false;
+    bool cli_decoder_backend_override_ = false;
     std::atomic<bool> channel_lock_enabled_{false};
     std::atomic<float> channel_lock_hz_{0.0f};
     std::atomic<int> channel_lock_track_id_{0};
@@ -240,6 +247,7 @@ private:
     std::thread record_thread_;
 
     dsp::FftEngine fft_engine_;
+    dsp::FftEngine waterfall_fft_engine_;
     std::unique_ptr<dsp::WaterfallModel> waterfall_model_;
 
     decoder::MorseDecoderPool decoder_pool_;
@@ -263,6 +271,7 @@ private:
     std::atomic<bool> dsp_running_{false};
     std::atomic<bool> demo_running_{false};
     std::atomic<bool> replay_running_{false};
+    std::atomic<bool> replay_reset_requested_{false};
     bool replay_finished_notified_ = false;
 };
 

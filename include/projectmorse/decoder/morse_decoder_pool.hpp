@@ -16,6 +16,11 @@
 
 namespace projectmorse::decoder {
 
+enum class DecoderBackendKind {
+    LegacyBeamV1,
+    BayesSeqV1,
+};
+
 struct CarrierObservation {
     int track_id = 0;
     float freq_hz = 0.0f;
@@ -28,6 +33,7 @@ struct DecodeUpdate {
     float freq_hz = 0.0f;
     float snr_db = 0.0f;
     float wpm = 0.0f;
+    float confidence = 0.0f;
     std::string text;
 };
 
@@ -41,10 +47,14 @@ public:
     MorseDecoderPool(const MorseDecoderPool&) = delete;
     MorseDecoderPool& operator=(const MorseDecoderPool&) = delete;
 
-    void start(size_t worker_count, UpdateCallback callback);
+    void start(size_t worker_count,
+               UpdateCallback callback,
+               DecoderBackendKind backend_kind = DecoderBackendKind::LegacyBeamV1);
     void stop();
 
     void submit(const std::vector<CarrierObservation>& observations);
+    DecoderBackendKind backendKind() const { return backend_kind_; }
+    const char* backendName() const;
 
 private:
     struct CarrierState {
@@ -70,10 +80,12 @@ private:
         std::array<float, 5> matched_hist{};
         int matched_hist_count = 0;
         int matched_hist_pos = 0;
+        int accepted_pulses = 0;
 
         uint64_t last_frame = 0;
         float last_freq_hz = 0.0f;
         float last_snr_db = 0.0f;
+        float decode_confidence = 0.0f;
 
         std::vector<SymbolHypothesis> beam;
         std::string text;
@@ -89,6 +101,8 @@ private:
 
     void workerLoop(size_t worker_index);
     void processObservation(size_t worker_index, const CarrierObservation& obs);
+    void processObservationLegacy(size_t worker_index, const CarrierObservation& obs);
+    void processObservationBayes(size_t worker_index, const CarrierObservation& obs);
     void maybeFinalizeGap(CarrierState& state, const CarrierObservation& obs, DecodeUpdate* out);
     void addSymbolFromPulse(CarrierState& state, float pulse_peak_snr_db);
     char decodeSymbol(const std::string& symbol) const;
@@ -98,6 +112,7 @@ private:
     std::vector<std::unique_ptr<Worker>> workers_;
     std::atomic<bool> running_{false};
     UpdateCallback callback_;
+    DecoderBackendKind backend_kind_{DecoderBackendKind::LegacyBeamV1};
 };
 
 }  // namespace projectmorse::decoder

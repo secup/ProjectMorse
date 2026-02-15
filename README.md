@@ -14,6 +14,11 @@ ProjectMorse is a cross-platform SDL2 desktop app for multi-threaded CW (Morse) 
 - `Decoder worker pool`: per-carrier state machines (hysteretic keying + timing to dits/dahs).
 - `UI thread`: SDL2 rendering of waterfall + decode panel.
 
+## Decoder Roadmap
+- Master implementation plan and tracking checklist:
+  - `docs/decoder_master_plan.md`
+- Current UI/log output includes decoder confidence (`0.00` to `1.00`) per track update.
+
 ## Build
 ```bash
 cmake -S . -B build
@@ -39,6 +44,24 @@ Output columns include:
 Manifest format (`tab` separated):
 `file    seconds    expected_tokens    expected_callsigns    expected_text`
 
+Generate synthetic CW replays (with smooth keying + optional noise):
+
+```bash
+tools/inject_cw_f32.py \
+  --output synthetic_known_perfect.f32 \
+  --duration-sec 30 \
+  --preamble "VVV VVV" \
+  --text "CQ CQ DE PM0TEST PM0TEST K" \
+  --start-sec 4.0 \
+  --freq 984 \
+  --wpm 18 \
+  --level-db -14 \
+  --ramp-auto \
+  --ramp-shape cosine \
+  --noise-db -42 \
+  --seed 7
+```
+
 ## Audio Input Settings
 Choose capture input at startup without editing code:
 
@@ -54,9 +77,19 @@ Choose capture input at startup without editing code:
 
 # Force synthetic demo source (no live audio capture)
 ./build/projectmorse --demo
+
+# Select decoder backend
+./build/projectmorse --decoder-backend legacy_beam_v1
+./build/projectmorse --decoder-backend bayes_seq_v1
 ```
 
 Use `./build/projectmorse --help` to view all options.
+
+Replay diagnostics helper:
+```bash
+# Save timestamped replay logs under logs/
+tools/capture_replay_logs.sh synthetic_smooth_v1.f32 2 50
+```
 
 In-app settings window:
 - Click `OPEN SETTINGS` in the bottom bar (or press `F1`) to open/close the settings window.

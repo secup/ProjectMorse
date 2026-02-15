@@ -19,12 +19,20 @@ namespace {
 
 constexpr float kTrackMatchHz = 32.0f;
 constexpr int kTrackMaxMissedFrames = 420;
-constexpr int kTrackOffObsMaxMissedFrames = 2;
+constexpr int kTrackOffObsMaxMissedFrames = 96;
 constexpr float kTrackSpawnSnrDb = 12.0f;
 constexpr float kPeakThresholdDb = 9.8f;
 constexpr float kPeakLocalProminenceDb = 3.6f;
 constexpr float kPeakMinSeparationHz = 36.0f;
-constexpr float kPeakSpawnMaxWidthHz = 160.0f;
+constexpr float kPeakSpawnMaxWidthHz = 120.0f;
+constexpr float kTrackSpawnImmediateSnrDb = 21.0f;
+constexpr float kTrackSpawnImmediateMaxWidthHz = 84.0f;
+constexpr float kTrackSpawnWarmupSnrDb = 16.0f;
+constexpr uint64_t kTrackSpawnWarmupFrames = 700;
+constexpr float kTrackSpawnGuardHz = 72.0f;
+constexpr float kTrackSpawnSuppressWindowHz = 120.0f;
+constexpr float kTrackSpawnSuppressSnrGapDb = 9.0f;
+constexpr float kTrackSpawnSuppressDominantSnrDb = 20.0f;
 constexpr float kChannelLockTrackAssignHz = 90.0f;
 constexpr float kChannelLockSpawnWindowHz = 120.0f;
 constexpr float kChannelLockToggleWindowHz = 32.0f;
@@ -59,10 +67,10 @@ constexpr float kWaterfallMaxDb = -20.0f;
 constexpr float kWaterfallGainMinDb = -120.0f;
 constexpr float kWaterfallGainMaxDb = 80.0f;
 constexpr float kWaterfallGainStepDb = 2.0f;
-constexpr float kWaterfallDisplayNoiseBelowDb = 16.0f;
-constexpr float kWaterfallDisplaySpanDb = 58.0f;
-constexpr float kWaterfallPersistRiseAlpha = 0.78f;
-constexpr float kWaterfallPersistFallAlpha = 0.18f;
+constexpr float kWaterfallDisplayNoiseBelowDb = 14.0f;
+constexpr float kWaterfallDisplaySpanDb = 50.0f;
+constexpr float kWaterfallTransientRiseAlpha = 0.42f;
+constexpr float kWaterfallTransientFallAlpha = 0.24f;
 constexpr float kDetectorTransientRiseCapDb = 8.0f;
 constexpr float kDetectorTransientFallAlpha = 0.72f;
 constexpr uint64_t kLiveCallbackTimeoutMs = 3400;
@@ -169,6 +177,29 @@ std::string inputNameLabel(const std::string& value) {
     return value.empty() ? "DEFAULT" : value;
 }
 
+std::string normalizeDecoderBackendName(std::string value) {
+    value = trim(std::move(value));
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+
+    if (value == "legacy" || value == "legacy_beam_v1") {
+        return "legacy_beam_v1";
+    }
+    if (value == "bayes" || value == "bayes_seq_v1") {
+        return "bayes_seq_v1";
+    }
+    return {};
+}
+
+decoder::DecoderBackendKind decoderBackendKindFromName(const std::string& value) {
+    const std::string normalized = normalizeDecoderBackendName(value);
+    if (normalized == "bayes_seq_v1") {
+        return decoder::DecoderBackendKind::BayesSeqV1;
+    }
+    return decoder::DecoderBackendKind::LegacyBeamV1;
+}
+
 struct LikelyCwScore {
     float score = 0.0f;
     int matched_patterns = 0;
@@ -222,38 +253,6 @@ std::string compactDecodedText(const std::string& text, size_t max_chars) {
         compact = compact.substr(compact.size() - max_chars);
     }
     return compact;
-}
-
-void appendRollingTextHistory(std::string& history,
-                              const std::string& previous_window,
-                              const std::string& new_window,
-                              size_t max_chars) {
-    if (new_window.empty()) {
-        return;
-    }
-
-    if (history.empty()) {
-        history = new_window;
-    } else if (new_window == previous_window) {
-        return;
-    } else {
-        size_t overlap = 0;
-        const size_t max_overlap = std::min(previous_window.size(), new_window.size());
-        for (size_t len = max_overlap; len > 0; --len) {
-            if (previous_window.compare(previous_window.size() - len, len, new_window, 0, len) == 0) {
-                overlap = len;
-                break;
-            }
-        }
-
-        if (overlap < new_window.size()) {
-            history.append(new_window.substr(overlap));
-        }
-    }
-
-    if (history.size() > max_chars) {
-        history.erase(0, history.size() - max_chars);
-    }
 }
 
 std::vector<std::string> wrapMonospaceText(const std::string& text,
@@ -485,10 +484,14 @@ App::App(Settings settings)
     : settings_(std::move(settings)),
       audio_ring_(static_cast<size_t>(cfg_.sample_rate * 20)),
       record_ring_(static_cast<size_t>(cfg_.sample_rate * 90)),
-      fft_engine_(static_cast<size_t>(cfg_.fft_size)) {
+      fft_engine_(static_cast<size_t>(cfg_.fft_size)),
+      waterfall_fft_engine_(static_cast<size_t>(waterfall_fft_size_)) {
     cli_input_override_ = !settings_.input_device.empty() || settings_.input_device_index >= 0;
     cli_demo_override_ = settings_.force_demo_input;
+    cli_decoder_backend_override_ = !settings_.decoder_backend.empty();
     selected_input_name_ = settings_.input_device;
+    const std::string normalized_backend = normalizeDecoderBackendName(settings_.decoder_backend);
+    settings_.decoder_backend = normalized_backend.empty() ? "legacy_beam_v1" : normalized_backend;
 
     const float bin_hz = static_cast<float>(cfg_.sample_rate) / static_cast<float>(cfg_.fft_size);
     fft_start_bin_ = std::max(0, static_cast<int>(std::ceil(cfg_.passband_low_hz / bin_hz)));
@@ -499,6 +502,21 @@ App::App(Settings settings)
     fft_end_bin_ = std::min(fft_end_bin_, nyquist_bin);
 
     waterfall_width_ = std::max(8, fft_end_bin_ - fft_start_bin_ + 1);
+    const float wf_bin_hz = static_cast<float>(cfg_.sample_rate) / static_cast<float>(waterfall_fft_size_);
+    waterfall_fft_start_bin_ = std::max(0, static_cast<int>(std::ceil(cfg_.passband_low_hz / wf_bin_hz)));
+    waterfall_fft_end_bin_ = std::max(waterfall_fft_start_bin_ + 1,
+                                      static_cast<int>(std::floor(cfg_.passband_high_hz / wf_bin_hz)));
+    waterfall_fft_end_bin_ = std::min(waterfall_fft_end_bin_, (waterfall_fft_size_ / 2));
+    const int wf_local_max_bin = std::max(1, waterfall_fft_end_bin_ - waterfall_fft_start_bin_);
+    waterfall_fft_index_map_.resize(static_cast<size_t>(waterfall_width_), 0.0f);
+    for (int x = 0; x < waterfall_width_; ++x) {
+        const int detector_bin = fft_start_bin_ + x;
+        const float freq_hz = static_cast<float>(detector_bin) * bin_hz;
+        const float wf_local_bin = (freq_hz / wf_bin_hz) - static_cast<float>(waterfall_fft_start_bin_);
+        waterfall_fft_index_map_[static_cast<size_t>(x)] =
+            std::clamp(wf_local_bin, 0.0f, static_cast<float>(wf_local_max_bin));
+    }
+
     waterfall_model_ = std::make_unique<dsp::WaterfallModel>(waterfall_width_, cfg_.waterfall_height);
     applyWaterfallDisplayRange();
 }
@@ -558,6 +576,7 @@ bool App::init() {
         return !waiting_for_live_callbacks_.load();
     };
 
+    bool dsp_started = false;
     if (!settings_.replay_input_path.empty()) {
         using_replay_input_ = true;
         using_demo_input_ = false;
@@ -570,7 +589,10 @@ bool App::init() {
             return false;
         }
         active_input_label_ = "REPLAY: " + replay_path.filename().string();
+        startDspThread();
+        dsp_started = true;
         if (!startReplayThread()) {
+            stopDspThread();
             std::fprintf(stderr, "Replay input initialization failed for '%s'.\n",
                          settings_.replay_input_path.c_str());
             return false;
@@ -654,7 +676,9 @@ bool App::init() {
         }
     }
 
-    startDspThread();
+    if (!dsp_started) {
+        startDspThread();
+    }
     running_.store(true);
     return true;
 }
@@ -713,6 +737,7 @@ bool App::initSdl() {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return false;
     }
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
     logInputEvent("SDL initialized (audio driver=%s).",
                   SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "none");
 
@@ -892,11 +917,27 @@ void App::initDecoderPool() {
     if (workers == 0) {
         workers = 4;
     }
-    workers = std::clamp(workers, static_cast<size_t>(2), static_cast<size_t>(12));
+    if (!settings_.replay_input_path.empty()) {
+        workers = 1;
+    }
+    workers = std::clamp(workers, static_cast<size_t>(1), static_cast<size_t>(12));
+
+    const std::string normalized_backend = normalizeDecoderBackendName(settings_.decoder_backend);
+    if (!normalized_backend.empty()) {
+        settings_.decoder_backend = normalized_backend;
+    } else {
+        logInputEvent("Unknown decoder backend '%s'; falling back to legacy_beam_v1.",
+                      settings_.decoder_backend.c_str());
+        settings_.decoder_backend = "legacy_beam_v1";
+    }
+    const auto backend_kind = decoderBackendKindFromName(settings_.decoder_backend);
 
     decoder_pool_.start(workers, [this](const decoder::DecodeUpdate& update) {
         decode_updates_.push(update);
-    });
+    }, backend_kind);
+    logInputEvent("Decoder backend active: %s (workers=%zu).",
+                  decoder_pool_.backendName(),
+                  workers);
 }
 
 void App::shutdown() {
@@ -1071,10 +1112,12 @@ void App::dspLoop() {
     std::vector<float> band_row(static_cast<size_t>(waterfall_width_), -120.0f);
     std::vector<float> detector_row(static_cast<size_t>(waterfall_width_), -120.0f);
     std::vector<float> detector_row_smoothed(static_cast<size_t>(waterfall_width_), -120.0f);
-    std::vector<float> display_row(static_cast<size_t>(waterfall_width_), -120.0f);
-    std::vector<float> waterfall_persist_row(static_cast<size_t>(waterfall_width_), -120.0f);
+    std::vector<float> waterfall_spectrum_db;
+    std::vector<float> display_raw_row(static_cast<size_t>(waterfall_width_), -120.0f);
+    std::vector<float> display_freq_smoothed_row(static_cast<size_t>(waterfall_width_), -120.0f);
+    std::vector<float> display_temporal_row(static_cast<size_t>(waterfall_width_), 0.0f);
     bool detector_row_ready = false;
-    bool waterfall_persist_ready = false;
+    bool display_temporal_ready = false;
 
     std::vector<DspTrack> tracks;
     tracks.reserve(static_cast<size_t>(cfg_.max_tracks));
@@ -1086,6 +1129,36 @@ void App::dspLoop() {
     uint64_t last_dsp_summary_ms = 0;
 
     while (dsp_running_.load()) {
+        if (replay_reset_requested_.exchange(false)) {
+            logInputEvent("Replay loop boundary: resetting DSP/decoder state.");
+            pending.clear();
+            tracks.clear();
+            pending_spawns.clear();
+            next_track_id = 1;
+            frame_index = 0;
+
+            detector_row_ready = false;
+            display_temporal_ready = false;
+            std::fill(detector_row.begin(), detector_row.end(), -120.0f);
+            std::fill(detector_row_smoothed.begin(), detector_row_smoothed.end(), -120.0f);
+            std::fill(display_raw_row.begin(), display_raw_row.end(), -120.0f);
+            std::fill(display_freq_smoothed_row.begin(), display_freq_smoothed_row.end(), -120.0f);
+            std::fill(display_temporal_row.begin(), display_temporal_row.end(), -120.0f);
+
+            audio_ring_.clear();
+            decode_updates_.clear();
+            decoder_pool_.stop();
+            initDecoderPool();
+
+            {
+                std::lock_guard<std::mutex> lock(carrier_visual_mutex_);
+                carrier_visuals_.clear();
+            }
+            dsp_peak_count_.store(0);
+            dsp_track_count_.store(0);
+            dsp_observation_count_.store(0);
+        }
+
         const size_t popped = audio_ring_.pop(input_chunk.data(), input_chunk.size());
         if (popped == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1129,39 +1202,60 @@ void App::dspLoop() {
                 detector_row_smoothed = detector_row;
             }
 
-            const float display_noise_floor_db = estimateNoiseFloor(band_row);
             const float detector_noise_floor_db = estimateNoiseFloor(detector_row_smoothed);
             if (waterfall_model_) {
-                if (band_row.size() >= 3) {
-                    display_row[0] = band_row[0];
-                    for (size_t i = 1; i + 1 < band_row.size(); ++i) {
-                        display_row[i] = (0.20f * band_row[i - 1]) +
-                                         (0.60f * band_row[i]) +
-                                         (0.20f * band_row[i + 1]);
+                if (pending.size() >= static_cast<size_t>(waterfall_fft_size_)) {
+                    const float* waterfall_window =
+                        pending.data() + (pending.size() - static_cast<size_t>(waterfall_fft_size_));
+                    waterfall_fft_engine_.computeMagnitudeDb(waterfall_window, waterfall_spectrum_db);
+
+                    const int wf_local_max_bin = std::max(1, waterfall_fft_end_bin_ - waterfall_fft_start_bin_);
+                    for (size_t i = 0; i < display_raw_row.size(); ++i) {
+                        const float idx_f = waterfall_fft_index_map_[i];
+                        const int idx_lo = std::clamp(static_cast<int>(std::floor(idx_f)), 0, wf_local_max_bin);
+                        const int idx_hi = std::clamp(idx_lo + 1, 0, wf_local_max_bin);
+                        const float frac = std::clamp(idx_f - static_cast<float>(idx_lo), 0.0f, 1.0f);
+
+                        const int bin_lo = waterfall_fft_start_bin_ + idx_lo;
+                        const int bin_hi = waterfall_fft_start_bin_ + idx_hi;
+                        const float v_lo = waterfall_spectrum_db[static_cast<size_t>(bin_lo)];
+                        const float v_hi = waterfall_spectrum_db[static_cast<size_t>(bin_hi)];
+                        display_raw_row[i] = v_lo + (frac * (v_hi - v_lo));
                     }
-                    display_row[band_row.size() - 1] = band_row[band_row.size() - 1];
                 } else {
-                    display_row = band_row;
+                    display_raw_row = band_row;
                 }
 
-                if (!waterfall_persist_ready) {
-                    waterfall_persist_row = display_row;
-                    waterfall_persist_ready = true;
-                } else {
-                    for (size_t i = 0; i < display_row.size(); ++i) {
-                        const float prev = waterfall_persist_row[i];
-                        const float target = display_row[i];
-                        const float alpha = (target >= prev) ? kWaterfallPersistRiseAlpha : kWaterfallPersistFallAlpha;
-                        waterfall_persist_row[i] = prev + (alpha * (target - prev));
+                if (display_raw_row.size() >= 3) {
+                    display_freq_smoothed_row[0] = display_raw_row[0];
+                    for (size_t i = 1; i + 1 < display_raw_row.size(); ++i) {
+                        display_freq_smoothed_row[i] = (0.08f * display_raw_row[i - 1]) +
+                                                       (0.84f * display_raw_row[i]) +
+                                                       (0.08f * display_raw_row[i + 1]);
                     }
-                    display_row = waterfall_persist_row;
+                    display_freq_smoothed_row[display_raw_row.size() - 1] = display_raw_row[display_raw_row.size() - 1];
+                } else {
+                    display_freq_smoothed_row = display_raw_row;
                 }
 
+                if (!display_temporal_ready) {
+                    display_temporal_row = display_freq_smoothed_row;
+                    display_temporal_ready = true;
+                } else {
+                    for (size_t i = 0; i < display_freq_smoothed_row.size(); ++i) {
+                        const float prev = display_temporal_row[i];
+                        const float current = display_freq_smoothed_row[i];
+                        const float alpha = (current >= prev) ? kWaterfallTransientRiseAlpha : kWaterfallTransientFallAlpha;
+                        display_temporal_row[i] = prev + (alpha * (current - prev));
+                    }
+                }
+
+                const float display_noise_floor_db = estimateNoiseFloor(display_temporal_row);
                 const float display_gain_db = waterfall_gain_db_runtime_.load();
                 const float display_min_db = display_noise_floor_db - kWaterfallDisplayNoiseBelowDb + display_gain_db;
                 const float display_max_db = display_min_db + kWaterfallDisplaySpanDb;
                 waterfall_model_->setRange(display_min_db, display_max_db);
-                waterfall_model_->pushRow(display_row);
+                waterfall_model_->pushRow(display_temporal_row);
             }
             const auto peaks = detectPeaks(detector_row_smoothed, detector_noise_floor_db);
             auto observations = updateTrackers(peaks,
@@ -1473,6 +1567,7 @@ void App::replayLoop() {
     const size_t chunk_samples = static_cast<size_t>(std::max(64, cfg_.hop_size));
     std::vector<float> chunk(chunk_samples, 0.0f);
     auto next_tick = std::chrono::steady_clock::now();
+    replay_reset_requested_.store(false);
 
     while (replay_running_.load()) {
         input.read(reinterpret_cast<char*>(chunk.data()),
@@ -1491,6 +1586,17 @@ void App::replayLoop() {
                                   settings_.replay_input_path.c_str());
                     break;
                 }
+                replay_reset_requested_.store(true);
+                const uint64_t wait_deadline_ms = monotonicMs() + 1200;
+                while (replay_running_.load() &&
+                       replay_reset_requested_.load() &&
+                       monotonicMs() < wait_deadline_ms) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (replay_reset_requested_.load()) {
+                    logInputEvent("Replay loop reset wait timed out; continuing.");
+                }
+                next_tick = std::chrono::steady_clock::now();
                 continue;
             }
             break;
@@ -1608,6 +1714,27 @@ std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<P
     std::vector<decoder::CarrierObservation> out;
     out.reserve(peaks.size() + tracks.size());
 
+    const auto spawn_track_from_peak = [&](const Peak& peak, int confirm_hits, bool immediate) {
+        DspTrack t;
+        t.id = next_track_id++;
+        t.freq_hz = peak.freq_hz;
+        t.snr_db = peak.snr_db;
+        t.seen = true;
+        t.missed_frames = 0;
+        tracks.push_back(t);
+
+        logDetectEvent("TRACK_NEW id=%d freq=%0.1fHz snr=%0.1fdB width=%0.1fHz confirm=%d immediate=%d frame=%llu",
+                       t.id,
+                       t.freq_hz,
+                       t.snr_db,
+                       peak.width_hz,
+                       confirm_hits,
+                       immediate ? 1 : 0,
+                       static_cast<unsigned long long>(frame_index));
+
+        out.push_back({t.id, t.freq_hz, t.snr_db, frame_index});
+    };
+
     for (const auto& peak : peaks) {
         int best_idx = -1;
         float best_diff = kTrackMatchHz;
@@ -1638,6 +1765,42 @@ std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<P
             if (lock_enabled && std::fabs(peak.freq_hz - lock_hz) > kChannelLockSpawnWindowHz) {
                 continue;
             }
+            bool shadowed_by_dominant = false;
+            for (const auto& existing : tracks) {
+                if (existing.missed_frames > kTrackOffObsMaxMissedFrames) {
+                    continue;
+                }
+                const float diff = std::fabs(existing.freq_hz - peak.freq_hz);
+                if (diff < kTrackSpawnGuardHz) {
+                    shadowed_by_dominant = true;
+                    break;
+                }
+                if (diff > kTrackSpawnSuppressWindowHz) {
+                    continue;
+                }
+                if (existing.snr_db < kTrackSpawnSuppressDominantSnrDb) {
+                    continue;
+                }
+                if ((existing.snr_db - peak.snr_db) >= kTrackSpawnSuppressSnrGapDb) {
+                    shadowed_by_dominant = true;
+                    break;
+                }
+            }
+            if (shadowed_by_dominant) {
+                continue;
+            }
+
+            const bool strong_narrow_immediate =
+                (peak.snr_db >= kTrackSpawnImmediateSnrDb) &&
+                (peak.width_hz <= kTrackSpawnImmediateMaxWidthHz);
+            const bool warmup_immediate =
+                (frame_index <= kTrackSpawnWarmupFrames) &&
+                (peak.snr_db >= kTrackSpawnWarmupSnrDb) &&
+                (peak.width_hz <= kPeakSpawnMaxWidthHz);
+            if (strong_narrow_immediate || warmup_immediate) {
+                spawn_track_from_peak(peak, 1, true);
+                continue;
+            }
 
             int pending_idx = -1;
             float pending_best_diff = kPendingSpawnMatchHz;
@@ -1662,23 +1825,10 @@ std::vector<decoder::CarrierObservation> App::updateTrackers(const std::vector<P
 
                 if (pending_track.hits >= kPendingSpawnMinHits &&
                     static_cast<int>(tracks.size()) < cfg_.max_tracks) {
-                    DspTrack t;
-                    t.id = next_track_id++;
-                    t.freq_hz = pending_track.freq_hz;
-                    t.snr_db = pending_track.snr_db;
-                    t.seen = true;
-                    t.missed_frames = 0;
-                    tracks.push_back(t);
-
-                    logDetectEvent("TRACK_NEW id=%d freq=%0.1fHz snr=%0.1fdB width=%0.1fHz confirm=%d frame=%llu",
-                                   t.id,
-                                   t.freq_hz,
-                                   t.snr_db,
-                                   peak.width_hz,
-                                   pending_track.hits,
-                                   static_cast<unsigned long long>(frame_index));
-
-                    out.push_back({t.id, t.freq_hz, t.snr_db, frame_index});
+                    Peak promoted = peak;
+                    promoted.freq_hz = pending_track.freq_hz;
+                    promoted.snr_db = pending_track.snr_db;
+                    spawn_track_from_peak(promoted, pending_track.hits, false);
                     pending_spawns.erase(pending_spawns.begin() + static_cast<std::ptrdiff_t>(pending_idx));
                 }
             } else if (pending_spawns.size() < kPendingSpawnMaxEntries) {
@@ -1769,8 +1919,12 @@ void App::drainDecodeUpdates() {
         slot.freq_hz = update.freq_hz;
         slot.snr_db = update.snr_db;
         slot.wpm = update.wpm;
+        slot.confidence = std::clamp(update.confidence, 0.0f, 1.0f);
         slot.text = update.text;
-        appendRollingTextHistory(slot.full_text, previous_text, update.text, kTrackFullTextMaxChars);
+        slot.full_text = update.text;
+        if (slot.full_text.size() > kTrackFullTextMaxChars) {
+            slot.full_text.erase(0, slot.full_text.size() - kTrackFullTextMaxChars);
+        }
         slot.updated_ms = now_ms;
 
         if (update.text.empty() || update.text == previous_text) {
@@ -1802,11 +1956,12 @@ void App::drainDecodeUpdates() {
             tail = tail.substr(tail.size() - kDecodeLogTailChars);
         }
 
-        logDetectEvent("DECODE id=%d freq=%0.1fHz snr=%0.1fdB wpm=%0.1f text='%s'",
+        logDetectEvent("DECODE id=%d freq=%0.1fHz snr=%0.1fdB wpm=%0.1f conf=%0.2f text='%s'",
                        update.track_id,
                        update.freq_hz,
                        update.snr_db,
                        update.wpm,
+                       slot.confidence,
                        tail.c_str());
         decode_log_last_len_[update.track_id] = text_len;
         decode_log_last_ms_[update.track_id] = now_ms;
@@ -1981,6 +2136,11 @@ void App::loadPersistedSettings() {
                                                          kWaterfallGainMinDb,
                                                          kWaterfallGainMaxDb);
             }
+        } else if (key == "decoder_backend" && !cli_decoder_backend_override_) {
+            const std::string normalized = normalizeDecoderBackendName(value);
+            if (!normalized.empty()) {
+                settings_.decoder_backend = normalized;
+            }
         }
     }
 }
@@ -1999,6 +2159,7 @@ bool App::savePersistedSettings() {
     output << "input_device=" << selected_input_name_ << "\n";
     output << "prefer_demo=" << (settings_.force_demo_input ? 1 : 0) << "\n";
     output << "waterfall_gain_db=" << settings_.waterfall_gain_db << "\n";
+    output << "decoder_backend=" << settings_.decoder_backend << "\n";
     return output.good();
 }
 
@@ -2481,6 +2642,7 @@ void App::renderHeader() {
     const uint64_t dropped = dropped_input_samples_.load();
     const uint32_t now_ms = SDL_GetTicks();
     int decoded_active = 0;
+    float decoded_conf_sum = 0.0f;
     for (const auto& [id, d] : track_display_) {
         (void)id;
         if (d.text.empty()) {
@@ -2488,11 +2650,17 @@ void App::renderHeader() {
         }
         if (now_ms >= d.updated_ms && (now_ms - d.updated_ms) <= kDecodedTrackActiveMs) {
             decoded_active++;
+            decoded_conf_sum += std::clamp(d.confidence, 0.0f, 1.0f);
         }
     }
+    const int decoded_conf_pct = (decoded_active > 0)
+                                     ? static_cast<int>(std::lround((decoded_conf_sum / static_cast<float>(decoded_active)) * 100.0f))
+                                     : 0;
 
     std::string mode = using_demo_input_ ? "INPUT: DEMO" : ("INPUT: " + active_input_label_);
     mode += "   DROP:" + std::to_string(dropped);
+    const std::string backend_short = (settings_.decoder_backend == "bayes_seq_v1") ? "BAYES" : "LEGACY";
+    mode += "   DEC:" + backend_short;
     if (channel_lock_enabled_.load()) {
         char lock_buf[40];
         std::snprintf(lock_buf, sizeof(lock_buf), "   LOCK:%0.0FHZ", channel_lock_hz_.load());
@@ -2501,6 +2669,7 @@ void App::renderHeader() {
     if (font_.measureTextWidth(mode, 1) > (rw - 36)) {
         mode = using_demo_input_ ? "DEMO   DROP:" : "LIVE   DROP:";
         mode += std::to_string(dropped);
+        mode += " D:" + std::string((settings_.decoder_backend == "bayes_seq_v1") ? "B" : "L");
         if (channel_lock_enabled_.load()) {
             char lock_buf[24];
             std::snprintf(lock_buf, sizeof(lock_buf), " L:%0.0F", channel_lock_hz_.load());
@@ -2513,6 +2682,7 @@ void App::renderHeader() {
     stats += "  TRACKS:" + std::to_string(std::max(0, dsp_track_count_.load()));
     stats += "  OBS:" + std::to_string(std::max(0, dsp_observation_count_.load()));
     stats += "  DECODERS:" + std::to_string(decoded_active);
+    stats += "  CONF:" + std::to_string(decoded_conf_pct);
     const int stats_w = font_.measureTextWidth(stats, 1);
     if (stats_w < (rw / 2)) {
         font_.drawText(renderer_, rw - 18 - stats_w, 34, stats, SDL_Color{146, 230, 186, 255}, 1);
@@ -2520,6 +2690,7 @@ void App::renderHeader() {
         std::string compact = "T:" + std::to_string(std::max(0, dsp_track_count_.load()));
         compact += " O:" + std::to_string(std::max(0, dsp_observation_count_.load()));
         compact += " D:" + std::to_string(decoded_active);
+        compact += " C:" + std::to_string(decoded_conf_pct);
         compact += " P:" + std::to_string(std::max(0, dsp_peak_count_.load()));
         const int compact_w = font_.measureTextWidth(compact, 1);
         font_.drawText(renderer_, rw - 18 - compact_w, 34, compact, SDL_Color{146, 230, 186, 255}, 1);
@@ -2870,10 +3041,15 @@ void App::renderTrackPanel() {
     for (const auto& row : rows) {
         const std::string& source_text = row.display.full_text.empty() ? row.display.text : row.display.full_text;
         LikelyCwScore score = scoreLikelyCwText(source_text, row.display.snr_db, row.display.wpm);
+        const float confidence = std::clamp(row.display.confidence, 0.0f, 1.0f);
         const bool has_keyword_hit = score.matched_patterns > 0;
         const bool strong_generic = score.score >= 7.0f &&
                                     row.display.snr_db >= 8.5f &&
-                                    score.normalized_text.size() >= 8;
+                                    score.normalized_text.size() >= 8 &&
+                                    confidence >= 0.55f;
+        if (has_keyword_hit && confidence < 0.30f) {
+            continue;
+        }
         if (!has_keyword_hit && !strong_generic) {
             continue;
         }
@@ -2966,9 +3142,10 @@ void App::renderTrackPanel() {
         char meta_line[192];
         std::snprintf(meta_line,
                       sizeof(meta_line),
-                      "T%02d SC%0.1f %4.0fHZ HIT:%s",
+                      "T%02d SC%0.1f CF%02d %4.0fHZ HIT:%s",
                       row.id,
                       row.score,
+                      static_cast<int>(std::lround(std::clamp(row.display.confidence, 0.0f, 1.0f) * 99.0f)),
                       row.display.freq_hz,
                       row.tags.c_str());
         font_.drawText(renderer_,
@@ -3061,11 +3238,12 @@ void App::renderTrackPanel() {
 
         char line[256];
         std::snprintf(line, sizeof(line),
-                      "T%02d  %5.0fHZ  SNR %4.1F  %4.1FWPM",
+                      "T%02d  %5.0fHZ  SNR %4.1F  %4.1FWPM  CF%02d",
                       row.id,
                       row.display.freq_hz,
                       row.display.snr_db,
-                      row.display.wpm);
+                      row.display.wpm,
+                      static_cast<int>(std::lround(std::clamp(row.display.confidence, 0.0f, 1.0f) * 99.0f)));
         font_.drawText(renderer_,
                        panel.x + 10,
                        y,
@@ -3227,6 +3405,14 @@ void App::renderSettingsWindow() {
                    SDL_Color{222, 230, 238, 255},
                    1);
     drawButton(ui.mode_toggle_button, using_demo_input_ ? "SWITCH LIVE" : "SWITCH DEMO", false);
+
+    const std::string decoder_line = "DECODER BACKEND: " + settings_.decoder_backend;
+    font_.drawText(renderer_,
+                   x,
+                   ui.gain_down_button.y - 10,
+                   fit(decoder_line),
+                   SDL_Color{132, 171, 214, 255},
+                   1);
 
     char gain_line[96];
     std::snprintf(gain_line, sizeof(gain_line), "WATERFALL GAIN: %+0.1f DB", settings_.waterfall_gain_db);

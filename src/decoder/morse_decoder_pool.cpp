@@ -31,6 +31,9 @@ constexpr size_t kBeamWidth = 4;
 constexpr size_t kBeamMaxSymbolLen = 6;
 constexpr float kBeamBranchFloor = 0.05f;
 constexpr float kCharConfidenceMargin = 0.22f;
+constexpr float kCharFallbackScoreFloor = 0.30f;
+constexpr float kConfidenceEmaAlpha = 0.28f;
+constexpr float kConfidenceNoSignalDecay = 0.985f;
 
 const std::unordered_map<std::string, char>& morseMap() {
     static const std::unordered_map<std::string, char> kMap = {
@@ -57,13 +60,16 @@ MorseDecoderPool::~MorseDecoderPool() {
     stop();
 }
 
-void MorseDecoderPool::start(size_t worker_count, UpdateCallback callback) {
+void MorseDecoderPool::start(size_t worker_count,
+                             UpdateCallback callback,
+                             DecoderBackendKind backend_kind) {
     stop();
 
     if (worker_count == 0) {
         worker_count = 1;
     }
 
+    backend_kind_ = backend_kind;
     callback_ = std::move(callback);
     workers_.clear();
     workers_.resize(worker_count);
@@ -99,6 +105,16 @@ void MorseDecoderPool::stop() {
 
     workers_.clear();
     callback_ = {};
+}
+
+const char* MorseDecoderPool::backendName() const {
+    switch (backend_kind_) {
+        case DecoderBackendKind::LegacyBeamV1:
+            return "legacy_beam_v1";
+        case DecoderBackendKind::BayesSeqV1:
+            return "bayes_seq_v1";
+    }
+    return "legacy_beam_v1";
 }
 
 void MorseDecoderPool::submit(const std::vector<CarrierObservation>& observations) {
@@ -145,6 +161,19 @@ void MorseDecoderPool::workerLoop(size_t worker_index) {
 }
 
 void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObservation& obs) {
+    if (backend_kind_ == DecoderBackendKind::BayesSeqV1) {
+        processObservationBayes(worker_index, obs);
+        return;
+    }
+    processObservationLegacy(worker_index, obs);
+}
+
+void MorseDecoderPool::processObservationBayes(size_t worker_index, const CarrierObservation& obs) {
+    // Phase 1 scaffold: keep output contract stable while bayes backend is implemented.
+    processObservationLegacy(worker_index, obs);
+}
+
+void MorseDecoderPool::processObservationLegacy(size_t worker_index, const CarrierObservation& obs) {
     auto& state = workers_[worker_index]->states[obs.track_id];
 
     if (state.last_frame > 0 && obs.frame_index > state.last_frame + 1) {
@@ -183,6 +212,8 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
         if (state.snr_peak_db < (state.snr_floor_db + 1.0f)) {
             state.snr_peak_db = state.snr_floor_db + 1.0f;
         }
+    } else {
+        state.decode_confidence *= kConfidenceNoSignalDecay;
     }
 
     const float floor_db = (state.snr_floor_db > -100.0f)
@@ -300,6 +331,7 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
         pending_update.freq_hz = obs.freq_hz;
         pending_update.snr_db = obs.snr_db;
         pending_update.wpm = estimateWpm(state.dot_frames);
+        pending_update.confidence = std::clamp(state.decode_confidence, 0.0f, 1.0f);
         callback_(pending_update);
     }
 }
@@ -312,8 +344,8 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
     }
 
     const float dot = std::max(2.0f, state.dot_frames);
-    const int char_gap = std::max(3, static_cast<int>(std::lround(2.8f * dot)));
-    const int word_gap = std::max(7, static_cast<int>(std::lround(6.4f * dot)));
+    const int char_gap = std::max(2, static_cast<int>(std::lround(2.2f * dot)));
+    const int word_gap = std::max(5, static_cast<int>(std::lround(5.2f * dot)));
 
     if (!state.beam.empty() && !state.char_committed_this_gap && state.off_frames >= char_gap) {
         char best_char = '?';
@@ -338,9 +370,25 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
         }
 
         const float margin = best_score - second_score;
-        const bool confident = (best_char != '?') &&
+        const bool has_symbol = (best_char != '?');
+        const bool confident = has_symbol &&
                                (second_score <= -1e8f || margin >= kCharConfidenceMargin);
-        if (confident) {
+        const bool fallback_commit = has_symbol && (best_score >= kCharFallbackScoreFloor);
+        const bool commit_char = confident || fallback_commit;
+        if (commit_char) {
+            const float margin_conf = std::clamp((margin - kCharConfidenceMargin) / 1.0f, 0.0f, 1.0f);
+            const float score_conf = std::clamp((best_score - 0.75f) / 2.0f, 0.0f, 1.0f);
+            const float snr_conf = std::clamp((obs.snr_db - 7.0f) / 16.0f, 0.0f, 1.0f);
+            float char_confidence = (0.54f * margin_conf) + (0.30f * score_conf) + (0.16f * snr_conf);
+            if (!confident) {
+                char_confidence = std::min(char_confidence, 0.22f);
+            }
+            if (state.decode_confidence <= 0.0f) {
+                state.decode_confidence = char_confidence;
+            } else {
+                state.decode_confidence =
+                    ((1.0f - kConfidenceEmaAlpha) * state.decode_confidence) + (kConfidenceEmaAlpha * char_confidence);
+            }
             state.text.push_back(best_char);
         }
 
@@ -348,7 +396,7 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
         state.beam.push_back(CarrierState::SymbolHypothesis{{}, 0.0f});
         state.char_committed_this_gap = true;
 
-        if (confident) {
+        if (commit_char) {
             if (state.text.size() > 120) {
                 state.text.erase(0, state.text.size() - 120);
             }
@@ -357,6 +405,7 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
             out->freq_hz = obs.freq_hz;
             out->snr_db = obs.snr_db;
             out->wpm = estimateWpm(state.dot_frames);
+            out->confidence = std::clamp(state.decode_confidence, 0.0f, 1.0f);
             out->text = state.text;
         }
     }
@@ -373,6 +422,7 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
             out->freq_hz = obs.freq_hz;
             out->snr_db = obs.snr_db;
             out->wpm = estimateWpm(state.dot_frames);
+            out->confidence = std::clamp(state.decode_confidence, 0.0f, 1.0f);
             out->text = state.text;
         }
     }
@@ -455,6 +505,8 @@ void MorseDecoderPool::addSymbolFromPulse(CarrierState& state, float pulse_peak_
         }
     }
     state.beam = std::move(unique);
+
+    state.accepted_pulses = std::min(state.accepted_pulses + 1, 1000000);
 
     if (pulse <= split) {
         state.dot_frames = 0.82f * dot + 0.18f * pulse;

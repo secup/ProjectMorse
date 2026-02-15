@@ -1,6 +1,7 @@
 #include "projectmorse/dsp/waterfall_model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace projectmorse::dsp {
@@ -63,36 +64,29 @@ bool WaterfallModel::copyRgb(std::vector<uint8_t>& out_rgb) const {
 uint8_t WaterfallModel::toIntensity(float db) const {
     const float t = (db - min_db_) / (max_db_ - min_db_);
     const float clamped = std::clamp(t, 0.0f, 1.0f);
-    return static_cast<uint8_t>(clamped * 255.0f);
+    const float gamma = std::pow(clamped, 2.0f);
+    const float compressed = gamma / (gamma + 0.14f);
+    const float scaled = std::clamp((compressed - 0.03f) / 0.86f, 0.0f, 1.0f);
+    return static_cast<uint8_t>(scaled * 255.0f);
 }
 
 void WaterfallModel::colorMap(uint8_t v, uint8_t& r, uint8_t& g, uint8_t& b) {
     const float x = static_cast<float>(v) / 255.0f;
-    if (x < 0.20f) {
-        const float t = x / 0.20f;
-        r = 0;
-        g = static_cast<uint8_t>(t * 64.0f);
-        b = static_cast<uint8_t>(38.0f + t * 150.0f);
-    } else if (x < 0.45f) {
-        const float t = (x - 0.20f) / 0.25f;
-        r = static_cast<uint8_t>(t * 26.0f);
-        g = static_cast<uint8_t>(64.0f + t * 162.0f);
-        b = static_cast<uint8_t>(188.0f + t * 52.0f);
-    } else if (x < 0.65f) {
-        const float t = (x - 0.45f) / 0.20f;
-        r = static_cast<uint8_t>(26.0f + t * 38.0f);
-        g = static_cast<uint8_t>(226.0f + t * 22.0f);
-        b = static_cast<uint8_t>(240.0f - t * 156.0f);
-    } else if (x < 0.82f) {
-        const float t = (x - 0.65f) / 0.17f;
-        r = static_cast<uint8_t>(64.0f + t * 176.0f);
-        g = static_cast<uint8_t>(248.0f - t * 36.0f);
-        b = static_cast<uint8_t>(84.0f - t * 72.0f);
+    if (x < 0.55f) {
+        const float t = x / 0.55f;
+        r = static_cast<uint8_t>(2.0f + t * 10.0f);
+        g = static_cast<uint8_t>(10.0f + t * 162.0f);
+        b = static_cast<uint8_t>(24.0f + t * 184.0f);
+    } else if (x < 0.85f) {
+        const float t = (x - 0.55f) / 0.30f;
+        r = static_cast<uint8_t>(12.0f + t * 64.0f);
+        g = static_cast<uint8_t>(172.0f + t * 72.0f);
+        b = static_cast<uint8_t>(208.0f + t * 32.0f);
     } else {
-        const float t = (x - 0.82f) / 0.18f;
-        r = 240;
-        g = static_cast<uint8_t>(212.0f - t * 152.0f);
-        b = static_cast<uint8_t>(12.0f + t * 32.0f);
+        const float t = (x - 0.85f) / 0.15f;
+        r = static_cast<uint8_t>(52.0f + t * 68.0f);
+        g = static_cast<uint8_t>(228.0f + t * 24.0f);
+        b = static_cast<uint8_t>(236.0f + t * 19.0f);
     }
 }
 

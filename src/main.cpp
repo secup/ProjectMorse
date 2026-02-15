@@ -1,6 +1,7 @@
 #include "projectmorse/audio/audio_capture.hpp"
 #include "projectmorse/core/app.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -18,6 +19,7 @@ void printUsage(const char* exe_name) {
                  "  --input-index <index>     Select capture device by index from --list-inputs.\n"
                  "  --input-file <file.f32>   Replay float32 mono samples from file.\n"
                  "  --replay-loop             Loop replay file continuously.\n"
+                 "  --decoder-backend <id>    Decoder backend: legacy_beam_v1 | bayes_seq_v1.\n"
                  "  --demo                    Force demo signal source instead of live capture.\n"
                  "  -rec [file]               Record received float32 samples to file.\n"
                  "  --rec-file <file>         Record received float32 samples to file.\n"
@@ -111,6 +113,14 @@ int main(int argc, char** argv) {
             settings.replay_loop = true;
             continue;
         }
+        if (arg == "--decoder-backend") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--decoder-backend requires a value.\n");
+                return 1;
+            }
+            settings.decoder_backend = argv[++i];
+            continue;
+        }
         if (arg == "-rec" || arg == "--rec") {
             settings.record_input_samples = true;
             if (i + 1 < argc) {
@@ -181,6 +191,22 @@ int main(int argc, char** argv) {
     }
     if (settings.record_input_samples && settings.record_output_path.empty()) {
         settings.record_output_path = defaultRecordingPath();
+    }
+    if (!settings.decoder_backend.empty()) {
+        std::string normalized = settings.decoder_backend;
+        for (char& ch : normalized) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (normalized == "legacy") {
+            normalized = "legacy_beam_v1";
+        } else if (normalized == "bayes") {
+            normalized = "bayes_seq_v1";
+        }
+        if (normalized != "legacy_beam_v1" && normalized != "bayes_seq_v1") {
+            std::fprintf(stderr, "Unknown decoder backend: %s\n", settings.decoder_backend.c_str());
+            return 1;
+        }
+        settings.decoder_backend = normalized;
     }
 
     projectmorse::core::App app(settings);
