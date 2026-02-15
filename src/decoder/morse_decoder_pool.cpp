@@ -207,7 +207,12 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
         }
 
         if (state.snr_floor_db < -100.0f) {
-            state.snr_floor_db = obs.snr_db;
+            // The first observation arrives during key-on (track was born
+            // from a detected peak).  Setting the floor to the signal level
+            // would zero the residual and make the entire first dit
+            // invisible to the keying detector.  Offset by the minimum
+            // spread so the first element is immediately detectable.
+            state.snr_floor_db = obs.snr_db - kAdaptiveMinSpreadDb;
         } else if (obs.snr_db < state.snr_floor_db) {
             state.snr_floor_db = obs.snr_db;
         } else {
