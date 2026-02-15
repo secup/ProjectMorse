@@ -376,15 +376,24 @@ void MorseDecoderPool::maybeFinalizeGap(CarrierState& state,
         const bool confident = has_symbol &&
                                (second_score <= -1e8f || margin >= kCharConfidenceMargin);
         const bool fallback_commit = has_symbol && (best_score >= kCharFallbackScoreFloor);
-        const bool commit_char = confident || fallback_commit;
+        bool commit_char = confident || fallback_commit;
+        float char_confidence = 0.0f;
         if (commit_char) {
             const float margin_conf = std::clamp((margin - kCharConfidenceMargin) / 1.0f, 0.0f, 1.0f);
             const float score_conf = std::clamp((best_score - 0.75f) / 2.0f, 0.0f, 1.0f);
             const float snr_conf = std::clamp((obs.snr_db - 7.0f) / 16.0f, 0.0f, 1.0f);
-            float char_confidence = (0.54f * margin_conf) + (0.30f * score_conf) + (0.16f * snr_conf);
+            char_confidence = (0.54f * margin_conf) + (0.30f * score_conf) + (0.16f * snr_conf);
             if (!confident) {
                 char_confidence = std::min(char_confidence, 0.22f);
             }
+
+            // During acquisition, suppress weak first-character commits.
+            if (state.text.empty() && state.accepted_pulses < 8 && char_confidence < 0.36f) {
+                commit_char = false;
+            }
+        }
+
+        if (commit_char) {
             if (state.decode_confidence <= 0.0f) {
                 state.decode_confidence = char_confidence;
             } else {
