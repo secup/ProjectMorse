@@ -323,7 +323,7 @@ LikelyCwScore scoreLikelyCwText(const std::string& raw_text, float snr_db, float
         float weight = 0.0f;
         bool strong = false;
     };
-    constexpr std::array<Pattern, 9> kPatterns{{
+    constexpr std::array<Pattern, 17> kPatterns{{
         {"CQ", 3.8f, true},
         {"TEST", 4.4f, true},
         {"599", 4.2f, true},
@@ -331,8 +331,16 @@ LikelyCwScore scoreLikelyCwText(const std::string& raw_text, float snr_db, float
         {"TU", 2.2f, false},
         {"DE", 2.0f, false},
         {"QRZ", 2.8f, true},
+        {"QRL", 2.6f, true},
+        {"QTH", 2.4f, true},
+        {"QSL", 2.4f, true},
+        {"QSO", 2.2f, true},
+        {"QRS", 2.0f, false},
+        {"RST", 2.4f, false},
         {"73", 1.8f, false},
         {"BK", 1.6f, false},
+        {"SK", 1.4f, false},
+        {"KN", 1.4f, false},
     }};
 
     std::vector<std::string> hit_tokens;
@@ -346,6 +354,29 @@ LikelyCwScore scoreLikelyCwText(const std::string& raw_text, float snr_db, float
             out.has_strong_keyword = out.has_strong_keyword || pattern.strong;
             hit_tokens.emplace_back(pattern.token);
         }
+    }
+
+    // Detect RST reports: any 3-digit number starting with 5 (e.g. 579, 559, 519)
+    for (size_t i = 0; i + 2 < out.normalized_text.size(); ++i) {
+        if (out.normalized_text[i] == '5' &&
+            out.normalized_text[i + 1] >= '1' && out.normalized_text[i + 1] <= '9' &&
+            out.normalized_text[i + 2] >= '1' && out.normalized_text[i + 2] <= '9') {
+            bool at_boundary = (i == 0 || out.normalized_text[i - 1] == ' ');
+            bool end_boundary = (i + 3 >= out.normalized_text.size() || out.normalized_text[i + 3] == ' ');
+            if (at_boundary && end_boundary) {
+                out.score += 3.6f;
+                out.has_strong_keyword = true;
+                hit_tokens.emplace_back(out.normalized_text.substr(i, 3));
+                break;
+            }
+        }
+    }
+
+    // A "?" is a valid CW exchange (QRL? shorthand or query)
+    // Give a moderate bonus that offsets the per-? penalty for 1-2 occurrences
+    if (out.normalized_text.find('?') != std::string::npos) {
+        out.score += 1.8f;
+        hit_tokens.emplace_back("?");
     }
 
     out.matched_patterns = static_cast<int>(hit_tokens.size());
