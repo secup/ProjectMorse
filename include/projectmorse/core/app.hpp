@@ -85,6 +85,7 @@ private:
         int id = 0;
         float freq_hz = 0.0f;
         float snr_db = 0.0f;
+        float instant_snr_db = -120.0f;
         float demod_phase = 0.0f;
         float demod_i_lp = 0.0f;
         float demod_q_lp = 0.0f;

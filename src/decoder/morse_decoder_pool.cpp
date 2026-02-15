@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 namespace projectmorse::decoder {
@@ -13,13 +15,17 @@ constexpr int kMinPulseFrames = 3;
 constexpr float kSnrEmaAlpha = 0.18f;
 constexpr float kFramesPerSecond = 100.0f;  // 10 ms hop.
 
-constexpr float kAdaptiveMinSpreadDb = 4.0f;
+constexpr float kAdaptiveMinSpreadDb = 8.0f;
 constexpr float kSnrFloorRiseAlpha = 0.025f;
-constexpr float kSnrPeakFallAlpha = 0.035f;
-constexpr int kKeyOnDebounceFrames = 2;
+constexpr float kSnrPeakFallAlpha = 0.008f;
+constexpr int kKeyOnDebounceFrames = 1;
 constexpr int kKeyOffDebounceFrames = 1;
-constexpr std::array<float, 5> kMatchedPulseTaps{{1.0f, 2.0f, 3.0f, 2.0f, 1.0f}};
-constexpr float kMatchedPulseTapNorm = 9.0f;
+// Matched filter bypassed: the Bayes posterior with instantaneous per-hop SNR
+// already provides temporal smoothing via its transition model.  Any causal
+// lookback here delays key-off detection and causes inter-element gaps to
+// merge at typical CW speeds (≥15 WPM).
+constexpr std::array<float, 5> kMatchedPulseTaps{{0.0f, 0.0f, 0.0f, 0.0f, 1.0f}};
+constexpr float kMatchedPulseTapNorm = 1.0f;
 constexpr size_t kBeamWidth = 4;
 constexpr size_t kBeamMaxSymbolLen = 6;
 constexpr float kBeamBranchFloor = 0.05f;
@@ -53,6 +59,36 @@ const std::unordered_map<std::string, char>& morseMap() {
         {".-.-.", '+'}, {"-...-", '='}, {"---...", ':'}
     };
     return kMap;
+}
+
+bool bayesTraceEnabled() {
+    static const bool kEnabled = []() {
+        const char* env = std::getenv("PM_BAYES_TRACE");
+        if (!env || env[0] == '\0') {
+            return false;
+        }
+        return env[0] != '0';
+    }();
+    return kEnabled;
+}
+
+int bayesTraceTrackId() {
+    static const int kTrackId = []() {
+        const char* env = std::getenv("PM_BAYES_TRACE_TRACK");
+        if (!env || env[0] == '\0') {
+            return 0;
+        }
+        return std::atoi(env);
+    }();
+    return kTrackId;
+}
+
+bool shouldTraceTrack(int track_id) {
+    if (!bayesTraceEnabled()) {
+        return false;
+    }
+    const int trace_track = bayesTraceTrackId();
+    return trace_track == 0 || trace_track == track_id;
 }
 
 }  // namespace
@@ -150,6 +186,8 @@ void MorseDecoderPool::workerLoop(size_t worker_index) {
 
 void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObservation& obs) {
     auto& state = workers_[worker_index]->states[obs.track_id];
+    const bool trace = shouldTraceTrack(obs.track_id);
+    const bool prev_key_down = state.key_down;
 
     if (state.last_frame > 0 && obs.frame_index > state.last_frame + 1) {
         const uint64_t missing = obs.frame_index - state.last_frame - 1;
@@ -200,7 +238,9 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
     const float spread_db = std::max(kAdaptiveMinSpreadDb, peak_db - floor_db);
 
     if (has_valid_snr) {
-        const float residual = std::max(0.0f, state.snr_ema_db - floor_db);
+        // Drive keying from near-instantaneous per-track SNR so key up/down
+        // transitions are not stretched by long EMA tails.
+        const float residual = std::max(0.0f, obs.snr_db - floor_db);
         state.matched_hist[static_cast<size_t>(state.matched_hist_pos)] = residual;
         state.matched_hist_pos = (state.matched_hist_pos + 1) % static_cast<int>(state.matched_hist.size());
         state.matched_hist_count =
@@ -329,6 +369,29 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
         pending_update.wpm = estimateWpm(state.dot_frames);
         pending_update.confidence = std::clamp(state.decode_confidence, 0.0f, 1.0f);
         callback_(pending_update);
+    }
+
+    if (trace) {
+        const bool key_toggled = prev_key_down != state.key_down;
+        const bool periodic = (obs.frame_index % 16ULL) == 0ULL;
+        if (key_toggled || emit || periodic) {
+            std::fprintf(stderr,
+                         "[ProjectMorse/Bayes] id=%d frame=%llu snr=%0.1f floor=%0.1f peak=%0.1f "
+                         "obs_on=%0.2f p_on=%0.2f key=%d on=%d off=%d dot=%0.1f dah=%0.1f text='%s'\n",
+                         obs.track_id,
+                         static_cast<unsigned long long>(obs.frame_index),
+                         obs.snr_db,
+                         floor_db,
+                         peak_db,
+                         p_obs_on,
+                         state.bayes_p_on,
+                         state.key_down ? 1 : 0,
+                         state.on_frames,
+                         state.off_frames,
+                         state.dot_frames,
+                         state.dah_frames,
+                         state.text.c_str());
+        }
     }
 }
 

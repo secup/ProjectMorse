@@ -1346,15 +1346,27 @@ void App::dspLoop() {
                         refined_snr_db = std::clamp(refined_snr_db, -20.0f, 50.0f);
                     }
                     t.snr_db = refined_snr_db;
+
+                    // Per-hop instantaneous SNR (no signal EMA) for keying decisions.
+                    // The demod EMA decays too slowly to resolve inter-element gaps
+                    // at typical CW speeds; the Bayes decoder provides its own
+                    // temporal smoothing via the posterior update.
+                    float instant = 20.0f * std::log10(std::max(1e-12f, signal_env / safe_noise));
+                    if (!std::isfinite(instant)) {
+                        instant = refined_snr_db;
+                    } else {
+                        instant = std::clamp(instant, -20.0f, 50.0f);
+                    }
+                    t.instant_snr_db = instant;
                 }
 
                 for (auto& obs : observations) {
-                    if (obs.snr_db <= -100.0f) {
-                        continue;
-                    }
                     for (const auto& t : tracks) {
                         if (t.id == obs.track_id) {
-                            obs.snr_db = t.snr_db;
+                            // Feed decoder with instantaneous per-hop SNR so that
+                            // key-off transitions are detected within 1-2 frames
+                            // instead of being smeared by the demod signal EMA.
+                            obs.snr_db = t.instant_snr_db;
                             break;
                         }
                     }
