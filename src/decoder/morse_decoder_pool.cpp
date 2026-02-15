@@ -10,21 +10,20 @@ namespace projectmorse::decoder {
 
 namespace {
 
-constexpr float kMinPulseSnrDb = 9.8f;
+constexpr float kMinPulseSnrDb = 8.0f;
 constexpr int kMinPulseFrames = 3;
 constexpr float kSnrEmaAlpha = 0.18f;
 constexpr float kFramesPerSecond = 100.0f;  // 10 ms hop.
 
 constexpr float kAdaptiveMinSpreadDb = 8.0f;
-constexpr float kSnrFloorRiseAlpha = 0.025f;
+constexpr float kSnrFloorRiseAlpha = 0.04f;
 constexpr float kSnrPeakFallAlpha = 0.008f;
-constexpr int kKeyOnDebounceFrames = 1;
+constexpr int kKeyOnDebounceFrames = 2;
 constexpr int kKeyOffDebounceFrames = 1;
-// Matched filter bypassed: the Bayes posterior with instantaneous per-hop SNR
-// already provides temporal smoothing via its transition model.  Any causal
-// lookback here delays key-off detection and causes inter-element gaps to
-// merge at typical CW speeds (≥15 WPM).
-constexpr std::array<float, 5> kMatchedPulseTaps{{0.0f, 0.0f, 0.0f, 0.0f, 1.0f}};
+// Light 2-frame blend: attenuates isolated single-frame noise spikes by 25%
+// while adding only ~0.25 frames of effective delay.  Heavier lookback would
+// merge inter-element gaps at typical CW speeds (≥15 WPM).
+constexpr std::array<float, 5> kMatchedPulseTaps{{0.0f, 0.0f, 0.0f, 0.25f, 0.75f}};
 constexpr float kMatchedPulseTapNorm = 1.0f;
 constexpr size_t kBeamWidth = 4;
 constexpr size_t kBeamMaxSymbolLen = 6;
@@ -341,7 +340,7 @@ void MorseDecoderPool::processObservation(size_t worker_index, const CarrierObse
                 }
 
                 state.key_down = true;
-                state.on_frames = 1;
+                state.on_frames = state.key_on_streak;
                 state.off_frames = 0;
                 state.pulse_peak_snr_db = snr_for_keying;
                 state.char_committed_this_gap = false;
